@@ -13,7 +13,7 @@
   "seen_retention_days": 21,
   "push_mode": "all",
   "push_min_score": 7,
-  "push_min_importance": 4,
+  "push_min_importance": 5,
   "push_max_per_ticker": 2,
   "heartbeat_after_quiet_runs": 2,
   "heartbeat_reminder_every": 4,
@@ -36,6 +36,7 @@
     "hkex": true,
     "yahoo_finance": true,
     "seeking_alpha": true,
+    "substack": true,
     "google_news_zh": true,
     "google_news_site": true,
     "google_news_macro": true,
@@ -57,5 +58,6 @@
     "sector_regulation": true
   },
   "ticker_meta": {},
-  "rss_feeds": {}
+  "rss_feeds": {},
+  "substack_feeds": []
 }

@@ -8,11 +8,10 @@
 #
 # What it does:
 #   1. Installs Python deps (requests, feedparser, edgartools, tzdata)
-#   2. Installs SIX DST-aware cron jobs that run news_updater.py THREE times a
+#   2. Installs FOUR DST-aware cron jobs that run news_updater.py TWICE a
 #      day, Monday to Friday:
 #        Run 1  00:00 ET - the Chinese news morning (12:00-13:00 Beijing)
 #        Run 2  09:15 ET - 15 minutes before the 09:30 ET open
-#        Run 3  17:00 ET - one hour after the 16:00 ET close
 #   3. VERIFIES the deployment WITHOUT running the pipeline. It used to run
 #      `--force --dry-run` "to confirm it works", which was not safe: every
 #      database write is gated on --no-write, so that test marked the items it
@@ -22,14 +21,14 @@
 # Why a cron job per season? US Eastern time shifts by 1 hour between DST
 # seasons, but cron fires at fixed UTC times. So we install one job
 # per run per season:
-#     Summer (EDT, UTC-4): 00:00 = 04:00, 09:15 = 13:15, 17:00 = 21:00 UTC
-#     Winter (EST, UTC-5): 00:00 = 05:00, 09:15 = 14:15, 17:00 = 22:00 UTC
+#     Summer (EDT, UTC-4): 00:00 = 04:00, 09:15 = 13:15 UTC
+#     Winter (EST, UTC-5): 00:00 = 05:00, 09:15 = 14:15 UTC
 # news_updater.py carries a tiny DST-aware guard that makes the
-# out-of-season job an instant no-op, so exactly three real runs happen
+# out-of-season job an instant no-op, so exactly two real runs happen
 # per day. This is reliable because cron does the exact timing and the
 # correct job is always already installed - no re-setup at DST flips.
 #
-# All three runs deliberately land OUTSIDE DeepSeek's peak-priced windows
+# Both runs deliberately land OUTSIDE DeepSeek's peak-priced windows
 # (01:00-04:00 / 06:00-10:00 UTC Mon-Fri, when API tokens cost DOUBLE):
 # every UTC time above is off-peak, so every AI call is half price.
 #
@@ -96,8 +95,8 @@ sudo rm -f /etc/cron.d/news-summer /etc/cron.d/news-winter 2>/dev/null || true
 
 # Compute both seasons UTC firing times from the SAME source of truth as
 # news_updater.py (America/New_York DST rules). Runs (ET): 00:00 (the Chinese
-# news morning - 12:00/13:00 Beijing), 09:15 (pre-open) and 17:00 (post-close).
-# All three land off-peak for AI pricing in BOTH seasons.
+# news morning - 12:00/13:00 Beijing) and 09:15 (pre-open).
+# Both land off-peak for AI pricing in BOTH seasons.
 SCHEDULE_JSON="$("$PYTHON" - <<'PYEOF'
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -118,7 +117,7 @@ def cron_fields(month, day, hour, minute):
     return u.strftime("%M"), u.strftime("%H")
 # July 1 = EDT (summer), Jan 1 = EST (winter). Each run gets its OWN line
 # because the minutes differ between runs.
-RUNS = [(0, 0), (9, 15), (17, 0)]
+RUNS = [(0, 0), (9, 15)]
 for season, month, day in (("summer", 7, 1), ("winter", 1, 1)):
     for i, (h, m) in enumerate(RUNS):
         mn, hr = cron_fields(month, day, h, m)
@@ -147,7 +146,7 @@ SUMMER_LINES="$(build_cron summer)"
 WINTER_LINES="$(build_cron winter)"
 # NOTE: "$( ... )" strips trailing newlines, so re-terminate explicitly with
 # printf '%s\n' - cron IGNORES (or warns on) a final line without a newline,
-# which would silently drop the LAST run of each season (the 17:00 ET job).
+# which would silently drop the LAST run of each season (the 09:15 ET job).
 echo "  Summer (EDT) cron: $(printf '%s' "$SUMMER_LINES" | tr '\n' '; ')"
 echo "  Winter (EST) cron: $(printf '%s' "$WINTER_LINES" | tr '\n' '; ')"
 
@@ -159,7 +158,7 @@ GREP="$(command -v grep || echo /bin/grep)"
 # pairs, so a failed SCHEDULE_JSON parse used to produce an EMPTY schedule that
 # still got "installed" and reported as success - leaving the VM with no jobs.
 SCHEDULE_COUNT="$(printf '%s\n%s\n' "$SUMMER_LINES" "$WINTER_LINES" | "$GREP" -c 'news_updater' || true)"
-if [ "${SCHEDULE_COUNT:-0}" -lt 6 ]; then
+if [ "${SCHEDULE_COUNT:-0}" -lt 4 ]; then
   echo "  ❌ Built only ${SCHEDULE_COUNT:-0} cron line(s); expected 4 (2 runs x 2 seasons)."
   echo "     The schedule could not be derived - nothing was installed."
   exit 1
@@ -267,11 +266,10 @@ rm -f /tmp/news_import_err
 
 echo ""
 echo "=============================================="
-echo " DONE! The news updater runs three times a day:"
+echo " DONE! The news updater runs twice a day:"
 echo "   Run 1: 00:00 ET (the Chinese news morning - 12:00-13:00 Beijing)"
 echo "   Run 2: 09:15 ET (15 min before the 09:30 ET open)"
-echo "   Run 3: 17:00 ET (one hour after the 16:00 ET close)"
-echo " All three sit outside DeepSeek's peak-priced hours (half-price AI)."
+echo " Both sit outside DeepSeek's peak-priced hours (half-price AI)."
 echo " It auto-adjusts for summer (EDT) and winter (EST)."
 echo ""
 echo " Nothing was fetched or sent by this setup - use the panel's"

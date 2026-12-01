@@ -1,40 +1,38 @@
 # 📰 PortfolioNewsUpdater — setup
 
-Searches your tickers for **new** SEC filings, **Chinese** news (Google News
-zh-CN, Eastmoney, Sina/Eastmoney 7x24 wires, Tavily), English news, and RSS
-items **three times a day** (00:00 / 09:15 / 17:00 ET). Everything found is
-stored in a SQLite news
+Searches your tickers for **new** SEC/HKEX filings, **Chinese** news (Google
+News zh-CN, Eastmoney, Sina/Eastmoney 7x24 wires, DeepSeek Search, Tavily),
+English news, **Substack** research, and RSS items **twice a day** (00:00 /
+09:15 ET). Everything found is stored in a SQLite news
 database (rolling ~3 weeks), translated to English and scored 1–10 by
 **DeepSeek AI**; only the **top items by importance** are pushed to your
 Telegram. Runs on the same **free** Google Cloud VM as your price monitor,
 so it costs **$0** for VM/network/storage.
 
-## Schedule (pinned to US market time, DST-aware)
+## Schedule (pinned to US/China market time, DST-aware)
 
 | Run | Time (US Eastern) | UTC summer (EDT) | UTC winter (EST) |
 |-----|-------------------|------------------|------------------|
-| 1 | **09:15 ET** (15 min before the 09:30 open) | 13:15 | 14:15 |
-| 2 | **17:00 ET** (one hour after the 16:00 close) | 21:00 | 22:00 |
+| 1 | **00:00 ET** (China news morning — 12:00–13:00 Beijing + US after-hours) | 04:00 | 05:00 |
+| 2 | **09:15 ET** (15 min before the 09:30 open / end of China news day) | 13:15 | 14:15 |
 
 All four UTC times sit **outside DeepSeek's peak-pricing windows**
 (01:00–04:00 & 06:00–10:00 UTC Mon–Fri — tokens cost **double** there), so
-**every AI call is billed at the half price** in both seasons.
+**every AI call is billed at the half price** in both seasons, while running 2×
+daily saves ~33% of free-tier API quotas (Tavily, EXA, DeepSeek, Google News).
 
-A third run at **19:00 ET** (= 07:00 Beijing, the Chinese pre-open) was tried and
-removed at the user's request. If you want it back it is one line in
-`SCHEDULE_RUN_TIMES` plus a re-run of the installer; note that without it nothing
-is read between 17:00 ET and 09:15 ET, so Chinese news breaking during the Asian
-session is picked up by the pre-open run (the wires are paginated back to their
-delta window, so it is captured — just hours later).
+A third run at **17:00 ET** (= 06:00 Beijing, before the Chinese day starts)
+was removed because it mostly repeated earlier runs while consuming a third of
+the API budget; US after-hours filings are picked up cleanly by the 00:00 ET
+run. If you ever want a third slot back, it is one entry in `SCHEDULE_RUN_TIMES`
+plus a re-run of the installer.
 
 Which run a digest came from is printed in its header
-(`📰 Portfolio News Digest (6 ticker(s)) · pre-open` / `· post-close`).
+(`📰 Portfolio News Digest (6 ticker(s)) · china-morning` / `· pre-open`).
 
 The installer puts cron jobs on the VM for both DST seasons and a tiny
 DST-aware guard inside `news_updater.py` makes the out-of-season jobs an
-instant no-op, so exactly **two real runs happen per weekday**. The old third run
-(23:00 ET / Beijing noon) fired at 03:00–04:00 UTC — deep inside peak — and was
-removed purely for AI cost.
+instant no-op, so exactly **two real runs happen per weekday**.
 
 > **Weekends are skipped.** The cron entries carry day-of-week `1-5`, so
 > Saturday and Sunday get no runs at all. If you want a weekend run, change
@@ -316,7 +314,7 @@ Checklist for a swap:
      rebrand ("Google" for Alphabet Inc.) — that is what this field is for.
    - **Push mode**: `all` pushes the top-N by AI importance; `score` only
      pushes items ≥ the min score. **Both modes apply the importance floor**
-     (`push_min_importance`, default 4) and the per-ticker cap.
+     (`push_min_importance`, default 5) and the per-ticker cap.
      `push_min_score` is **only read in `score` mode** — the panel greys the box
      out in `all` mode for that reason. `max_digest_items` caps the digest.
    - **Upload config to server** — this is the one step that ships everything:
@@ -555,8 +553,8 @@ python3 news_updater.py --translate=LX         # only one ticker
   of which was never sent — feeding that to the model made it suppress
   genuinely new items). `pushed_stories` is pruned at 3× the event window, so
   `seen_retention_days` no longer affects the model's memory.
-- **Importance floor** (`push_min_importance`, default 4): nothing below it is
-  pushed, even in "push everything" mode — kills ⭐1–3 noise.
+- **Importance floor** (`push_min_importance`, default 5): nothing below it is
+  pushed, even in "push everything" mode — kills ⭐1–4 noise.
 - **AI veto**: the AI's per-item `push` flag is honored — it can keep an item
   stored-only.
 - **Quiet-run heartbeat** (`heartbeat_after_quiet_runs`, default 2;
@@ -813,16 +811,14 @@ real failure.
 
 ## How the schedule stays reliable across DST
 
-- **Six cron jobs** are installed (three runs × two seasons), firing at the
-  correct UTC times for **00:00, 09:15 and 17:00 ET** in summer (EDT) and
-  winter (EST): 04:00/13:15/21:00 UTC and 05:00/14:15/22:00 UTC.
-- The 00:00 ET run exists because this watchlist is covered by Chinese
-  sources: it lands at 12:00–13:00 Beijing, so the Chinese morning is read
-  as it happens. Without it, everything published 08:00–22:00 Beijing waited
-  for the 09:15 ET run — up to sixteen hours. The 17:00 ET run is 06:00
-  Beijing, i.e. before the Chinese day starts; it exists for US after-hours
-  filings (6-K/8-K), not for Chinese news.
+- **Four cron jobs** are installed (two runs × two seasons), firing at the
+  correct UTC times for **00:00 and 09:15 ET** in summer (EDT) and winter
+  (EST): 04:00/13:15 UTC and 05:00/14:15 UTC.
+- The 00:00 ET run lands at 12:00–13:00 Beijing (catching the Chinese morning
+  and US after-hours filings), and the 09:15 ET run lands 15 minutes before the
+  US open (21:15–22:15 Beijing, catching the rest of the Chinese news day and
+  pre-market releases).
 - `news_updater.py` has a **DST-aware guard** that skips the out-of-season
-  jobs instantly, so exactly **three** real runs per day.
+  jobs instantly, so exactly **two** real runs happen per weekday.
 - The installer also enables the cron daemon at boot and installs Python deps
   with `sudo` (so cron can import them).

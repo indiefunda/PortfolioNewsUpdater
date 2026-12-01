@@ -18,8 +18,8 @@ spec.loader.exec_module(nu)
 
 UTC = ZoneInfo("UTC")
 PEAK = [(1, 4), (6, 10)]           # DeepSeek double-price windows (UTC, Mon-Fri)
-CRON_SLOTS = [(4, 0), (5, 0), (13, 15), (21, 0), (14, 15), (22, 0)]   # what cron now fires
-EXPECTED_RUNS_PER_DAY = 3
+CRON_SLOTS = [(4, 0), (5, 0), (13, 15), (14, 15)]   # what cron now fires
+EXPECTED_RUNS_PER_DAY = 2
 
 print("cron slots (UTC) -> behavior")
 print("-" * 72)

@@ -2,8 +2,8 @@
 """
 PortfolioNewsUpdater - free stock news monitor (v2 - Chinese-first).
 
-Runs on a Google Cloud "Always Free" e2-micro VM. Three times a day, Monday to
-Friday (00:00, 09:15 and 17:00 ET - the cron entries carry day-of-week 1-5) it
+Runs on a Google Cloud "Always Free" e2-micro VM. Twice a day, Monday to
+Friday (00:00 and 09:15 ET - the cron entries carry day-of-week 1-5) it
 checks the configured tickers for NEW information since the last run - and for
 Chinese companies it searches CHINESE news sources using the company's Chinese
 name and its subsidiaries (e.g. LX -> 乐信, 分期乐, 桔子理财), plus official
@@ -16,9 +16,10 @@ Pipeline (v2):
   TICKERS (+ Chinese names/aliases/subsidiaries + websites + HK codes)
     -> [SEC EDGAR official JSON (exact acceptanceDateTime + 6-K/8-K exhibit
        text), HKEX official filings (prefix.do -> stockId -> titleSearchServlet),
-       Yahoo Finance & Seeking Alpha ticker RSS, Eastmoney 股吧 (Guba),
-       Google News EN/ZH, Google News site: (official websites), Eastmoney,
-       Eastmoney/Sina 7x24 wires, Tavily, DeepSeek Search (Chinese index), RSS]
+       Yahoo Finance & Seeking Alpha ticker RSS, Substack search & feeds,
+       Eastmoney 股吧 (Guba), Google News EN/ZH, Google News site: (official
+       websites), Eastmoney, Eastmoney/Sina 7x24 wires, Tavily, DeepSeek Search
+       (Chinese index), RSS]
     -> NORMALIZE -> RELEVANCE + JUNK GATES -> DEDUPLICATE (SQLite exact hash)
     -> stage every new item; AI ANALYSIS (one batched call per ticker):
        entity relevance check, translate to English, summarize, categorize,
@@ -248,8 +249,9 @@ EXA_PER_TICKER_DEFAULT = False
 # Semantic macro query - one EXA news search per run for BIG China news
 # (monetary, fiscal, fintech regulation, market risk) without relying on the
 # exact keywords.
-MACRO_EXA_QUERY = ("中国 重大经济政策 金融监管 助贷 消费金融 降息 降准 刺激 "
-                   "对金融科技和消费信贷公司的影响")
+MACRO_EXA_QUERY = ("中国 重大经济政策 金融监管 助贷 消费金融 互联网保险 十不得 "
+                   "金融黑灰产 反催收 消费贷ABS 流动性 降息 降准 刺激 "
+                   "对金融科技、互联网保险和消费信贷公司的影响")
 
 # Matches CJK characters to tag items as Chinese-language.
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -471,18 +473,38 @@ JUNK_CONTENT_PATTERNS = (
     r"shareholder reminder", r"securities fraud (?:class action|lawsuit)",
     r"encouraged to (?:contact|secure)", r"shareholder rights",
     r"reminds investors", r"investigation on behalf of",
-    r"集体诉讼", r"投资者索赔",
+    r"集体诉讼|集體訴訟", r"投资者索赔|投資者索賠", r"首席原告",
+    r"律师事务所|律師事務所",
+    r"\bpomerantz\b", r"levi\s*&\s*korsinsky", r"\brosen law\b",
+    r"\bbronstein\b", r"\bglancy\b", r"\bschall law\b", r"\bkessler topaz\b",
+    r"faruqi\s*&\s*faruqi", r"\bkaplan fox\b", r"\brobbins geller\b",
     # Quote / valuation / template pages.
     r"stock price,? news,? quote", r"quote & history", r"stock valuation",
     r"peer comparison", r"consensus (?:target|price target|rating)",
     r"stock forecast & analyst predictions", r"stock price prediction",
-    r"analyst ratings,? estimates", r"insider ownership and holdings",
+    r"analyst ratings,? estimates", r"insider ownership (?:&|and) holdings",
+    r"institutional (?:ownership|holdings) (?:&|and) major shareholders",
+    r"recent insider transactions", r"company profile\s*(?:&|and)\s*facts",
+    r"filings\s*(?:&|and)\s*announcements\s*\|",
+    r"stock analysis,\s*research,\s*financials",
     r"\bincome statement\b", r"\bbalance sheet\b",
     r"\bcash flow(?:\s+statement|\s*[-–—|])", r"\btechnical analysis\b",
-    # Chinese quote/profile/discussion template pages (DeepSeek / Xueqiu):
-    # "乐信(LX)_个股概览_...", "陆控(LU)_陆控怎么样 - 热门讨论 - 雪球".
-    r"个股概览", r"实时行情", r"走势图", r"行情走势", r"公司资料",
-    r"公司概况", r"财务概况", r"热门讨论", r"怎么样\s*[-–—]",
+    # Chinese quote/profile/discussion/screener template pages (DeepSeek / Xueqiu):
+    # "乐信(LX)_个股概览_...", "陆控(LU)_陆控怎么样 - 热门讨论 - 雪球",
+    # "乐信（LX）财务排雷：1项红灯", "元保（YB）机构持股与主要股东".
+    r"个股概览|個股概覽", r"实时行情|實時行情", r"走势图|走勢圖",
+    r"行情走势|行情走勢", r"公司资料|公司資料",
+    r"公司概况|公司概況", r"财务概况|財務概況", r"热门讨论|熱門討論",
+    r"怎么样\s*[-–—]", r"财务排雷|財務排雷", r"机构持股与主要股东|機構持股與主要股東",
+    # Chinese daily closing-price bot recaps (Stockstar / Sina newbd):
+    # "陆金所控股（LU.US）11月30日收盘报7.23美元/股，涨5.24%",
+    # "乐信收涨5.9%，成交额43.8万美元".
+    r"收盘(?:报|涨|跌|收平).*?(?:[%％]|美元|港元|元/股)",
+    r"收(?:涨|跌)\s*[\d.]+\s*[%％].*成交额",
+    # Forex-broker SEO scraper clones recycling the same China fintech pieces:
+    # "...-ATFX外汇平台官网", "...-EBC外汇官网", "...-IG外汇官网".
+    r"[-–—]\s*(?:atfx|ebc|ig|tickmill|vantage|fxpro|ec\s*markets|xm|exness|"
+    r"ic\s*markets|pepperstone|avatrade)[^\s]{0,16}(?:外汇|外匯|官网|官網|平台)",
     # Profile / quote pages the new DeepSeek fan-out surfaced for quiet names.
     r"公司做什麼|公司做什么", r"首页概览|首頁概覽", r"过往股价|過往股價",
     r"公司简介|公司簡介", r"公司概览|公司概覽",
@@ -496,13 +518,16 @@ JUNK_CONTENT_PATTERNS = (
     r"(?:sets|hits?) new (?:12|twelve)-month (?:low|high)",
     r"stock (?:holds|holding) (?:ground|steady)",
     r"here'?s what happened", r"stock price today",
-    # US auto-generated filler (Zacks/Yahoo/MarketBeat templates). A non-Chinese
-    # watchlist is dominated by these: they mention the ticker, are published
-    # daily, and carry no information about the business.
+    # US auto-generated filler (Zacks/Yahoo/MarketBeat/Motley Fool/Simply Wall St).
     r"what you should know", r"shares? (?:sold|bought|acquired|purchased) by",
     r"(?:gains?|falls?|slides?|rises?|drops?|jumps?) as (?:the )?market",
     r"stock price (?:down|up|falls?|rises?|jumps?|drops?|slides?)",
     r"should you (?:buy|sell|hold)", r"time to (?:buy|sell)",
+    r"should value investors buy", r"\b3 key takeaways\b",
+    r"why is .{1,60} stock (?:rising|falling|moving|up|down) today",
+    r"analysts offer insights on",
+    r'stock now rated ["\'“]?[a-z][a-z\s-]{1,20}["\'”]? by',
+    r"may be below fair value",
     r"press releases?$", r"earnings calendar for", r"options chain",
 )
 
@@ -1360,7 +1385,7 @@ def stage_item(conn, item):
     """
     if NO_WRITE:
         return
-    if is_junk_host(item.get("url", "")):
+    if is_junk_url(item.get("url", "")):
         return
     now = datetime.now(EASTERN).strftime("%Y-%m-%d %H:%M:%S")
     cur = conn.execute(
@@ -1583,7 +1608,7 @@ def insert_news(conn, item):
     # Tavily, but Google News / RSS / the 7x24 wires could in principle link a
     # content farm too, and this is the single point all of them funnel
     # through - so a farm that slips past a fetcher still never reaches the DB.
-    if is_junk_host(item.get("url", "")):
+    if is_junk_url(item.get("url", "")):
         return
     now = datetime.now(EASTERN).strftime("%Y-%m-%d %H:%M:%S")
     h = _hash_of(item)
@@ -3070,12 +3095,53 @@ def resolve_relevance(meta):
 
 # Known homonym organizations that collide with short ADR tickers in English
 # financial headlines (e.g. Korea's LG spin-off LX Group: LX Semicon, LX Pantos,
-# LX Hausys, LX International, LX MMA; unrelated Chinese surname "Lu <Given>").
+# LX Hausys, LX International, LX MMA; Super Bowl LX; unrelated Chinese surname
+# "Lu <Given>").
 _TICKER_HOMONYM_PATTERNS = {
     "lx": re.compile(
         r"\blx\s+(?:semicon|pantos|hausys|international|mma|mdi|group|"
-        r"holdings\s+corp)\b", re.IGNORECASE),
+        r"holdings\s+corp|giornata)\b|\bsuper\s+bowl\s+lx\b", re.IGNORECASE),
 }
+
+# Brand-level homonym vetoes applied BEFORE name matching so high-volume
+# unrelated homonyms cannot slip in through `mentions_company(title, names)`:
+#   * YB ("Yuanbao" / "元保"): Tencent's AI chatbot/search product "Tencent
+#     Yuanbao" (腾讯元宝 / Yuanbao Search / Yuanbao-Reranker) and Chinese price
+#     strings like "445元保一年" / "1元保卫战" (digit + 元保).
+#   * CAAS ("恒隆"): Hong Kong's Hang Lung Properties (恒隆地产 / 恒隆广场).
+_YB_TENCENT_RE = re.compile(
+    r"腾讯元宝|騰訊元寶|"
+    r"\byuanbao[\s\-]+(?:search|reranker|ai|chatbot|assistant|app|model)\b|"
+    r"\btencent(?:'s)?\s+(?:ai\s+)?(?:chatbot\s+)?yuanbao\b|"
+    r"\byuanbao\b.{0,24}\b(?:tencent|deepseek|wechat|qq\s+browser)\b",
+    re.IGNORECASE,
+)
+_YB_PRICE_PHRASE_RE = re.compile(r"[0-9一二三四五六七八九十百千万萬]\s*元\s*保")
+_YB_INSURANCE_CONTEXT_RE = re.compile(
+    r"元保(?:集团|保险|科技|数科|香港|科创|有限公司|\(|（)|"
+    r"yuanbao\s+inc|\bnasdaq:\s*yb\b|\(yb\)",
+    re.IGNORECASE,
+)
+_CAAS_HANGLUNG_RE = re.compile(r"恒隆地产|恒隆地產|恒隆广场|恒隆廣場|恒隆物业|恒隆物業")
+_CAAS_AUTO_RE = re.compile(r"汽车|汽車|转向|轉向|中汽|湖北恒隆|荆州恒隆|caas", re.IGNORECASE)
+
+
+def _is_brand_homonym_collision(ticker_l, raw_title, hay):
+    """True when a headline clearly refers to an unrelated namesake."""
+    if ticker_l == "yb":
+        if _YB_TENCENT_RE.search(raw_title) or _YB_TENCENT_RE.search(hay):
+            if not _YB_INSURANCE_CONTEXT_RE.search(raw_title):
+                return True
+        if ("元保" in raw_title and _YB_PRICE_PHRASE_RE.search(raw_title)
+                and not _YB_INSURANCE_CONTEXT_RE.search(raw_title)):
+            # Strip digit+元保 occurrences; if no real 元保 mention remains, reject.
+            cleaned = _YB_PRICE_PHRASE_RE.sub("", raw_title)
+            if "元保" not in cleaned:
+                return True
+    elif ticker_l == "caas":
+        if _CAAS_HANGLUNG_RE.search(raw_title) and not _CAAS_AUTO_RE.search(raw_title):
+            return True
+    return False
 
 
 def passes_relevance(item, meta, resolved):
@@ -3101,6 +3167,9 @@ def passes_relevance(item, meta, resolved):
     hay = " ".join(str(item.get(k) or "") for k in ("title", "snippet")).lower()
     raw_title = strip_outlet_tail(item.get("title"))
     title_l = raw_title.lower()
+    ticker = str(item.get("ticker") or "").lower()
+    if _is_brand_homonym_collision(ticker, raw_title, hay):
+        return "unrelated"
     # The NAME must be in the TITLE. Matching title+snippet let an aggregator
     # page qualify through its sidebar: a Yahoo Finance page headed "Yiren Digital
     # Ltd. (YRD) Stock Price..." was stored as LX news because its excerpt listed
@@ -3244,7 +3313,7 @@ def ingest_items(conn, all_new, source, items, ticker, since_dt, max_age_hours,
         # after mark_seen had already committed, leaving a hash that blocked the
         # real article forever (and an item that was pushable yet absent from the
         # browser).
-        if is_junk_host(item.get("url", "")) or is_junk_host(item.get("origin", "")):
+        if is_junk_url(item.get("url", "")) or is_junk_url(item.get("origin", "")):
             bump("junk_host")
             continue
         # Claim-farming and quote/valuation template pages. These are not news
@@ -3354,7 +3423,7 @@ def build_zh_terms(meta):
             return
         if any(w in v for w in _QUERY_WORDS):
             return
-        if is_generic_term(v):
+        if is_generic_term(v) or v in ("恒隆",):
             return
         if "http" in v or re.fullmatch(r"[a-z0-9.\-]+\.[a-z]{2,}", v.lower()):
             return
@@ -4970,7 +5039,7 @@ def fetch_rss(url, ticker, since_dt=None, source="RSS", lang="en"):
     if is_google:
         if time.time() < _GOOGLE_COOLDOWN_UNTIL:
             return None
-        time.sleep(0.4)          # be polite: ~40 Google calls per run
+        time.sleep(0.8)          # be polite: fewer calls + wider spacing avoids 429s
     try:
         resp = requests.get(url, headers=HEADERS, timeout=20)
         if is_google and resp.status_code == 429:
@@ -5091,6 +5160,47 @@ def fetch_google_news_zh(query, ticker, since_dt, source="GoogleNewsZH", edition
     floor = datetime.min.replace(tzinfo=EASTERN)
     out.sort(key=lambda it: _parse_pub(it.get("date", "")) or floor, reverse=True)
     return out
+
+
+def substack_query_for_ticker(meta, en_terms, ticker):
+    """
+    Build a strict `site:substack.com` Google News RSS query for one ticker.
+
+    Substack is a major source of deep-dive fundamental research on small-cap
+    China ADRs (Yuanbao, Lexin, Lufax, Qfin, CAAS), but naive queries bring
+    heavy homonym trash:
+      * bare 2-letter tickers ("LX", "LU", "YB") match Super Bowl LX, Roman
+        numerals, and unrelated names;
+      * bare "Yuanbao" matches Tencent's flagship AI chatbot/search product.
+
+    So this uses full company names only, adds insurance/ticker context for
+    Yuanbao, and caps the horizon at 30 days. Returns '' when no safe English
+    name is available.
+    """
+    tk = str(ticker or "").strip().upper()
+    name_en = str((meta or {}).get("name_en") or "").strip().strip('"')
+    # Collect unambiguous multi-char English names (skip bare 1-2 letter tickers
+    # and generic prose words).
+    raw_names = list(en_terms or []) + ([name_en] if name_en else [])
+    names, seen = [], set()
+    for n in raw_names:
+        s = str(n or "").strip().strip('"').rstrip(".,")
+        sl = s.lower()
+        if not s or len(s) <= 2 or sl == tk.lower() or sl in seen:
+            continue
+        if sl in PROSE_COLLISION_WORDS or is_generic_term(s):
+            continue
+        seen.add(sl)
+        names.append(s)
+    if not names:
+        return ""
+    if tk == "YB" or any("yuanbao" in n.lower() for n in names):
+        return 'site:substack.com "Yuanbao" (YB OR insurance OR insurtech OR NASDAQ) when:30d'
+    # Prefer shorter crisp brand names (e.g. "Lexin", "Lufax", "Qifu") over
+    # full legal titles ("LexinFintech Holdings Ltd").
+    names.sort(key=len)
+    parts = [f'"{n}"' if " " in n else n for n in names[:3]]
+    return f"site:substack.com ({' OR '.join(parts)}) when:30d"
 
 
 # ---------------------------------------------------------------------------
@@ -5431,6 +5541,22 @@ JUNK_HOSTS = (
     # .com / .cn / .net junk (the heuristic deliberately does not run on these)
     "whatswebap.com", "baixi.net", "pc-kakaotalk.com.cn", "world-cn.cn",
     "mtsoln.com", "qrlwh.com", "fuhuikjjt.cn", "caifudd.cn", "4ke.cn",
+    # Static screener/directory sites and forex-broker SEO mirror farms
+    # observed in live P2/P3 archives (Nov 2026).
+    "getstockcheck.com", "stockvane.com",
+    "maotaikeji.cn", "jinrongkj.cn", "gelikejijt.cn", "zsyhkj.cn",
+    "xiamengkeji.cn", "jinfukecj.cn", "wuchihe.cn",
+)
+# Narrow static-page / price-bot URL paths on otherwise legitimate financial
+# hosts. Official Stockstar announcements (/AN20...) are untouched; only the
+# daily close-price bot (/RB20...) and static quote/profile tabs are matched.
+_JUNK_URL_PATH_RE = re.compile(
+    r"(?:finance\.yahoo\.com/quote/[^/]+/(?:profile|holders|key-statistics|financials)(?:/|$|[?#]))|"
+    r"(?:futunn\.com/stock/[^/]+/earnings(?:/|$|[?#]))|"
+    r"(?:(?:invest|www)\.cnyes\.com/usstock/detail/[^/]+/news(?:/|$|[?#]))|"
+    r"(?:smartkarma\.com/entities/[^/]+/announcements(?:/|$|[?#]))|"
+    r"(?:stockstar\.com/RB20\d{10,}\.shtml)",
+    re.IGNORECASE,
 )
 
 
@@ -5508,6 +5634,18 @@ def is_junk_host(url):
     return False
 
 
+def is_junk_url_path(url):
+    """True when a URL on a legitimate host is a static quote/profile/screener
+    tab or automated close-price bot page rather than a news article."""
+    return bool(url and _JUNK_URL_PATH_RE.search(str(url)))
+
+
+def is_junk_url(url):
+    """True when either the domain is a junk host OR the URL path is a static
+    quote/screener/price-bot template."""
+    return is_junk_host(url) or is_junk_url_path(url)
+
+
 def fetch_tavily(query, secrets, config, since_dt=None, limit=8, topic="news",
                  terms=None):
     """
@@ -5581,7 +5719,7 @@ def fetch_tavily(query, secrets, config, since_dt=None, limit=8, topic="news",
             url = r.get("url", "") or ""
             if not title:
                 continue
-            if is_junk_host(url):
+            if is_junk_url(url):
                 junk += 1
                 continue
             content = (r.get("content") or "")[:300]
@@ -5638,12 +5776,22 @@ MACRO_KEYWORDS = [    # Monetary policy
     r"刺激(经济|消费|内需|市场)", r"万亿", r"特别国债", r"专项债",
     r"财政(刺激|政策)", r"扩大内需", r"消费券", r"国常会", r"政治局会议",
     r"中央经济工作会议", r"中央金融工作会议",
-    # Fintech / consumer-loan regulation (the names that matter to the user)
-    r"助贷", r"网络小额贷款|网络小贷|互联网小额贷款", r"消费金融(监管|新规|公司)?",
+    # Fintech / consumer-loan / online-insurance regulation & liquidity
+    r"助贷", r"网络小额贷款|网络小贷|互联网小额贷款", r"消费金融(监管|新规|公司|ABS)?",
     r"小额贷款(新规|利率|监管)?", r"个人征信|征信(新规|监管)?",
-    r"金融监管总局|银保监会|国家金融监督管理总局", r"互联网金融(监管|整治|新规)?",
+    r"金融监管总局|银保监会|国家金融监督管理总局", r"互联网金融(监管|整治|新规|协会)?",
     r"互联网贷款(新规|监管)?", r"贷款(新规|年化利率|利率上限)", r"利率上限",
     r"现金贷", r"金融科技(监管|新规)?", r"人工智能(金融|信贷|风控)|AI(金融|贷款|信贷)",
+    # Online insurance ("10 Don'ts" / auto-debit / fee caps / health-ins shifts)
+    r"互联网保险(监管|新规|十不得|负面清单|整治|规范)?", r"保险中介|保险经纪(监管|新规)?",
+    r"报行合一", r"免健告", r"代理退保",
+    # Financial "black/gray" debt-evasion / anti-collection crackdown (directly
+    # impacts LX/LU/QFIN collection rates and YB fraudulent surrender claims)
+    r"金融黑灰产|黑灰产", r"反催收", r"恶意逃废债|逃废债",
+    # Consumer-loan ABS, non-bank liquidity & household credit contraction
+    r"消费贷ABS|消费金融ABS|助贷ABS", r"住户短期消费贷款|居民消费贷",
+    # Auto steering / smart chassis (CAAS industry shifts & national standards)
+    r"线控转向", r"智能底盘",
     # Markets / external risk
     r"中概股", r"中国金龙指数", r"熔断", r"千股跌停", r"退市新规",
     r"制裁", r"关税", r"出口管制", r"实体清单",
@@ -5654,8 +5802,13 @@ MACRO_TAGS = [
     ("降息", "RATE CUT"), ("加息", "RATE HIKE"), ("降准", "RRR CUT"),
     ("LPR", "LPR"), ("特别国债", "T-BOND ISSUE"), ("万亿", "HUGE STIMULUS"),
     ("刺激", "STIMULUS"), ("国常会", "STATE COUNCIL"), ("政治局", "POLITBURO"),
+    ("金融黑灰产|黑灰产|反催收|恶意逃废债|逃废债|代理退保", "ANTI-FRAUD CRACKDOWN"),
+    ("互联网保险|十不得|报行合一|免健告|水滴筹|水滴公司", "INSURTECH REG"),
+    ("消费贷ABS|消费金融ABS|助贷ABS|住户短期消费贷款|居民消费贷", "CREDIT & ABS"),
     ("助贷", "ASSISTED-LOAN REG"), ("消费金融", "CONSUMER-FINANCE REG"),
     ("网络小贷|网络小额贷款|互联网小额贷款", "ONLINE-LENDING REG"),
+    ("信也科技|嘉银科技", "FINTECH PEER"),
+    ("线控转向|智能底盘", "AUTO CHASSIS"),
     ("催收", "DEBT-COLLECTION"), ("现金贷", "CASH-LOAN REG"),
     ("金融监管总局|银保监会|国家金融监督管理总局", "FIN REGULATOR"),
     ("中概股|中国金龙", "CHINA ADR"), ("关税", "TARIFF"), ("制裁", "SANCTIONS"),
@@ -5664,7 +5817,7 @@ MACRO_TAGS = [
 # One compact Google News query for longer-form macro coverage (the wires
 # carry the flash items; this catches the articles). Uses OR + when:7d because
 # space-separated terms are AND-joined by Google News and returned 0 hits.
-MACRO_GNEWS_QUERY = "(央行降息 OR 央行降准 OR LPR OR 助贷监管 OR 消费金融监管 OR 中概股) when:7d"
+MACRO_GNEWS_QUERY = "(央行降息 OR 央行降准 OR LPR OR 助贷监管 OR 消费金融监管 OR 互联网保险监管 OR 金融黑灰产 OR 中概股) when:7d"
 # Primary regulator sources, reached through the news index because the
 # regulators' own listing pages are JavaScript-driven and their item APIs are
 # not public (verified 2026-10-06: the NFRA/CSRC list pages return a JS shell,
@@ -5682,37 +5835,53 @@ REGULATOR_SITE_QUERIES = (
 # INDUSTRY / THEME watch (the fix for "the 15-lender audit news never arrived")
 # ---------------------------------------------------------------------------
 # The per-ticker sources all require the COMPANY to be named, so a sector-wide
-# regulatory event - "中互金协会：15家助贷平台提交专项审计报告", "助贷业自律加码"
-# - is invisible: the headlines name the industry, not 乐信 or 奇富. These
-# queries search the THEMES instead, independent of any ticker, and their
-# results feed the China-macro/regulatory tier (where the AI writes the impact
-# line for the fintech names and the regulatory force-push applies).
+# regulatory event - "中互金协会：15家助贷平台提交专项审计报告", "互联网保险
+# 十不得", "网信办整治反催收黑灰产", "信也科技Q3国内放款腰斩" - is invisible
+# to per-ticker feeds: the headlines name the industry or a peer, not 乐信/元保.
+# These OR-batched queries (5 total, fewer than the old 6 to stay gentle on
+# Google News rate limits) search those THEMES and feed the China-macro tier.
 #
-# Deliberately narrow: each query pairs a sector noun with a policy/action word,
-# so the result set is regulation, not general industry chatter.
+# Deliberately narrow: each query pairs a sector/peer noun with a policy,
+# liquidity, or material-event word, and admission requires BOTH a sector/peer
+# pattern AND an action/material pattern so generic chatter stays out.
 SECTOR_REGULATORY_QUERIES = (
-    "助贷 专项审计",
-    "互联网贷款 自律",
-    "助贷 新规 监管",
-    "消费金融 监管 处罚",
-    "小额贷款 利率 新规",
-    "助贷平台 整改",
+    "(助贷 OR 互联网贷款) (专项审计 OR 自律 OR 新规 OR 监管 OR 整改 OR 座谈会) when:14d",
+    "(消费金融 OR 小额贷款 OR 融资担保) (监管 OR 处罚 OR 利率上限 OR 清退 OR 牌照) when:14d",
+    "(互联网保险 OR 水滴筹 OR 健康险) (十不得 OR 自动扣费 OR 静默续保 OR 负面清单 OR 报行合一 OR 免健告) when:14d",
+    "(金融黑灰产 OR 反催收 OR 恶意逃废债 OR 代理退保) (整治 OR 监管 OR 打击 OR 处置) when:14d",
+    "(消费贷ABS OR 消费金融ABS OR 住户短期消费贷款 OR 信也科技 OR 嘉银科技 OR 水滴公司) (发行 OR 流动性 OR 萎缩 OR 财报 OR 业绩 OR 扣费 OR 违规) when:14d",
 )
-# An item must match one of these to count as sector regulation. Kept separate
-# from MACRO_KEYWORDS so the queries can be broad while admission stays strict.
+# An item must match one of these to count as sector regulation / read-through.
+# Kept separate from MACRO_KEYWORDS so queries can be batched while admission
+# stays strict.
 SECTOR_REGULATORY_PATTERNS = (
     r"助贷", r"互联网贷款", r"网络小贷", r"网络小额贷款", r"小额贷款",
     r"消费金融", r"现金贷", r"贷款中介", r"汽车金融", r"征信", r"催收",
+    r"融资担保",
+    # Online insurance / insurtech (YB & peers)
+    r"互联网保险", r"保险中介", r"保险经纪", r"健康险", r"惠民保", r"水滴筹", r"水滴公司",
+    # Financial black/gray debt-evasion & surrender fraud
+    r"金融黑灰产", r"黑灰产", r"反催收", r"恶意逃废债", r"逃废债", r"代理退保",
+    # Consumer-loan ABS, liquidity & household credit volume
+    r"消费贷ABS", r"消费金融ABS", r"助贷ABS", r"住户短期消费贷款", r"居民消费贷",
+    # Direct listed fintech peers (FinVolution / Jiayin) for sector read-through
+    r"信也科技", r"嘉银科技",
+    # Auto smart chassis / steer-by-wire (CAAS standards & industry shifts)
+    r"线控转向", r"智能底盘",
     # Bank lending-conduct stories ("多家银行严控贷款违规流向…监管力度进一步
     # 增强") matter to the same lenders, and 贷款 alone would match everything.
     r"贷款违规", r"贷款流向", r"银行.{0,4}贷款", r"助贷机构",
 )
-# A policy/action word must ALSO be present: sector nouns alone match market
-# chatter ("助贷概念股大涨"), which is not regulation.
+# A policy/action/material-event word must ALSO be present: sector nouns alone
+# match market chatter ("助贷概念股大涨"), which is not actionable.
 SECTOR_ACTION_PATTERNS = (
     r"审计", r"自律", r"新规", r"监管", r"检查", r"处罚", r"罚款", r"约谈",
     r"整改", r"合规", r"通知", r"征求意见", r"利率上限", r"备案", r"清退",
     r"通报", r"整治", r"规范", r"指引", r"办法",
+    # Online insurance, symposiums, black-gray crackdowns, ABS/liquidity, peer earnings
+    r"十不得", r"负面清单", r"自动扣费", r"静默续保", r"报行合一", r"免健告",
+    r"座谈会", r"打击", r"处置", r"发行", r"流动性", r"萎缩", r"缩表", r"净减",
+    r"牌照", r"扣费", r"违规", r"财报", r"业绩", r"放款", r"国标", r"强制性标准",
 )
 # World news that is NOT market-moving for Chinese ADRs, however dramatic. Used
 # as a veto on the macro tier: drama scores high with an LLM, and without this a
@@ -5840,7 +6009,7 @@ def fetch_exa(query, secrets, config, since_dt=None, limit=6, with_text=False,
             url = r.get("url") or ""
             if not title:
                 continue
-            if is_junk_host(url):
+            if is_junk_url(url):
                 junk += 1
                 continue
             if enforce_delta:
@@ -5969,8 +6138,8 @@ def deepseek_ticker_query(meta, zh_terms, en_terms, ticker, since_dt):
 
 
 def deepseek_macro_query(since_dt):
-    return (f"中国 助贷 消费金融 监管 降准 降息 after:{_deepseek_after(since_dt)} "
-            f"lang:zh")[:128]
+    return (f"中国 助贷 消费金融 互联网保险 黑灰产 反催收 ABS 监管 降准 降息 "
+            f"after:{_deepseek_after(since_dt)} lang:zh")[:128]
 
 
 def deepseek_discovery_query(name_hint, name_en, ticker, overseas=False):
@@ -6221,7 +6390,7 @@ def fetch_deepseek_search(query, secrets, config, since_dt=None, limit=10,
         url = str(r.get("url") or "").strip()
         if not title or not url:
             continue
-        if is_junk_host(url):
+        if is_junk_url(url):
             junk += 1
             continue
         if terms and not tavily_term_match(title, terms, stems):
@@ -6643,13 +6812,26 @@ def ai_analyze(items, config, secrets, meta_map, conn=None, run_start=None,
         # which the prompt tells the model to compare against ITSELF - that is
         # how cross-source copies of one event (different outlet, different
         # URL) get collapsed instead of filling the digest with duplicates.
-        history = (get_recent_pushed_titles(conn, ticker, limit=SEMANTIC_DEDUP_HISTORY)
-                   if conn else [])
-        hist_lines = [f"- {t}" for t in history]
         mode = prompt_mode or ("macro" if ticker == "MACRO"
                                else "global" if ticker == "GLOBAL"
                                else "sector" if ticker.endswith("~SECTOR")
                                else "ticker")
+        history = (get_recent_pushed_titles(conn, ticker, limit=SEMANTIC_DEDUP_HISTORY)
+                   if conn else [])
+        if conn and mode in ("macro", "global"):
+            # Macro/global tiers store many items without pushing them (e.g.
+            # LPR unchanged, Lakala licence cancellation, forex clones). Add
+            # recent stored titles so the AI flags repeat re-reports as
+            # known_event instead of re-storing the same story every run.
+            seen_h = {t.split("  [", 1)[0].strip().lower() for t in history}
+            for t in get_recent_macro_titles(conn, ticker=ticker, days=7,
+                                             limit=SEMANTIC_DEDUP_HISTORY):
+                key = t.split("  [", 1)[0].strip().lower()
+                if key and key not in seen_h:
+                    seen_h.add(key)
+                    history.append(t)
+            history = history[:SEMANTIC_DEDUP_HISTORY + 15]
+        hist_lines = [f"- {t}" for t in history]
         if mode in ("macro", "global"):
             # Macro tiers: framed around impact on the user's ACTUAL holdings -
             # this used to name three tickers of one portfolio, so any other
@@ -6898,6 +7080,31 @@ def get_recent_pushed_titles(conn, ticker, limit=SEMANTIC_DEDUP_HISTORY):
     except Exception:
         return []
     return [f"{r[0]}  [sent {str(r[1])[:10]}]" for r in rows if r[0]]
+
+
+def get_recent_macro_titles(conn, ticker="MACRO", days=7,
+                            limit=SEMANTIC_DEDUP_HISTORY):
+    """
+    Recent stored/pushed titles for the MACRO / GLOBAL tiers (newest first).
+
+    Unlike per-ticker feeds, macro stories are frequently stored without being
+    pushed (importance 4-5, or below the macro push threshold). Reading only
+    `pushed_stories` left the macro AI blind to stories it had already stored a
+    few hours earlier (e.g. LPR unchanged, Lakala licence cancellation), so the
+    same event kept being re-scored and re-stored on subsequent runs.
+    """
+    if conn is None:
+        return []
+    cutoff = (datetime.now(EASTERN) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        rows = conn.execute(
+            "SELECT COALESCE(NULLIF(title_en, ''), title_raw), first_seen "
+            "FROM news WHERE ticker=? AND first_seen >= ? "
+            "ORDER BY first_seen DESC LIMIT ?",
+            (ticker, cutoff, limit)).fetchall()
+    except Exception:
+        return []
+    return [f"{r[0]}  [seen {str(r[1])[:10]}]" for r in rows if r[0]]
 
 
 
@@ -7356,18 +7563,17 @@ def collect_macro_items(conn, config, secrets, wire_cache, src_on,
     if src_on("sector_regulation"):
         added = 0
         for q in SECTOR_REGULATORY_QUERIES:
-            for res in (fetch_rss(google_news_url(q, "zh"), "MACRO", None,
-                                  source="Sector", lang="zh"),
-                        fetch_eastmoney_search(q, terms=[q.split()[0]])):
-                for it in (res or []):
-                    text = f"{it.get('title', '')} {it.get('snippet', '')}"
-                    if not is_sector_regulation(text):
-                        continue
-                    item = dict(it)
-                    item["ticker"] = "MACRO"
-                    item["source"] = "Sector"
-                    raw_items.append(item)
-                    added += 1
+            res = fetch_rss(google_news_url(q, "zh"), "MACRO", None,
+                            source="Sector", lang="zh")
+            for it in (res or []):
+                text = f"{it.get('title', '')} {it.get('snippet', '')}"
+                if not is_sector_regulation(text):
+                    continue
+                item = dict(it)
+                item["ticker"] = "MACRO"
+                item["source"] = "Sector"
+                raw_items.append(item)
+                added += 1
         if added:
             print(f"  [macro] industry-regulation queries added {added} candidate(s).")
 
@@ -7389,8 +7595,10 @@ def collect_macro_items(conn, config, secrets, wire_cache, src_on,
         # of them also showed up with no importance at all.
         if market_noise(hay):
             continue
-        # Claim-farming / quote-page filler is not macro news either.
-        if is_junk_content(f"{it.get('title', '')} {it.get('title_en', '')}"):
+        # Claim-farming / quote-page filler / forex-SEO scraper farms are not
+        # macro news either.
+        if is_junk_url(it.get("url", "")) or is_junk_content(
+                f"{it.get('title', '')} {it.get('title_en', '')}"):
             continue
         # Same speaker, same run -> one story, but keyed PER SOURCE: the two wires
         # often carry different remarks from the same ministry, and one shared set
@@ -7818,7 +8026,7 @@ def adhoc_collect(ticker, meta, config, secrets, days=ADHOC_DEFAULT_DAYS):
         # Junk-host filter. The live pipeline is protected by insert_news, but a
         # scan NEVER touches the database, so that safety net never ran here and
         # a content farm linked from Google News went straight into the overview.
-        if is_junk_host(it.get("url", "")):
+        if is_junk_url(it.get("url", "")):
             continue
         # Claim-farming / quote-page filler has no place in a research overview.
         if is_junk_content(f"{it.get('title', '')} {it.get('title_en', '')}"):
@@ -8494,7 +8702,7 @@ def select_push_items(enriched, config, conn=None, now=None):
     Returns the pushed list (subset of enriched, in push order).
     """
     push_mode = config.get("push_mode", "all")  # "all" | "score"
-    floor = _cfg_int(config, "push_min_importance", 4)
+    floor = _cfg_int(config, "push_min_importance", 5)
     min_score = _cfg_int(config, "push_min_score", 7)
     max_digest = _cfg_int(config, "max_digest_items", 10)
     max_per_ticker = max(1, _cfg_int(config, "push_max_per_ticker", 2))
@@ -8534,8 +8742,9 @@ def select_push_items(enriched, config, conn=None, now=None):
     #     freshness at all - it may be years old (two such rows were pushed) - so
     #     it is stored but never pushed. Regulatory items keep their exemption,
     #     and rolling-window corporate-action/HK sources carry their own
-    #     `_max_push_age_hours` ceiling so newly discovered events inside their
-    #     window are not killed by the 72h default.
+    #     `_max_push_age_hours` ceiling ONLY for primary corporate events (or
+    #     Substack deep dives, capped at 7d); non-primary commentary/screener
+    #     pages stay capped at the standard 72h `max_age`.
     if max_age > 0:
         fresh = []
         for it in unique:
@@ -8546,7 +8755,16 @@ def select_push_items(enriched, config, conn=None, now=None):
             if age is None:
                 it["_undated"] = True
                 continue
-            item_limit = max(max_age, int(it.get("_max_push_age_hours") or 0))
+            override_age = int(it.get("_max_push_age_hours") or 0)
+            if override_age > max_age:
+                if is_primary_event(it):
+                    item_limit = override_age
+                elif str(it.get("source") or "") == "Substack":
+                    item_limit = min(override_age, 7 * 24)
+                else:
+                    item_limit = max_age
+            else:
+                item_limit = max_age
             if age > item_limit:
                 it["_too_old"] = True
                 continue
@@ -8651,8 +8869,9 @@ def is_primary_event(item):
     """
     Is this a primary-source corporate fact rather than a write-up about one?
 
-    Ownership filings (SC 13G/13D, Form 4), periodic reports (6-K, 8-K, 20-F),
-    HKEX announcements, buybacks/dividends and regulatory actions are FACTS
+    Ownership filings (SC 13G/13D, Form 4, Form 144), periodic reports (6-K,
+    8-K, 20-F), HKEX announcements, reverse splits/ADS ratio changes,
+    buybacks/dividends, capital injections and regulatory actions are FACTS
     about the company. For a microcap they are frequently the only hard news in
     a month, so the model's "won't move the stock" veto must not apply to them.
 
@@ -8666,18 +8885,18 @@ def is_primary_event(item):
 
 
 PRIMARY_EVENT_RE = re.compile(
-    r"(?:\bSC\s+13[GD]\b|\b13[GD]\b|\bSCHEDULE\s+13|\bForm\s+[34]\b|\b[68]-K\b|"
-    r"\b20-F\b|\b10-Q\b|insider\b|持股|权益变动|增持|减持|回购|"
+    r"(?:\bSC\s+13[GD]\b|\b13[GD]\b|\bSCHEDULE\s+13|\bForm\s+(?:3|4|144)\b|"
+    r"\b[68]-K\b|\b20-F\b|\b10-Q\b|insider\b|reverse\s+split|ADS\s+ratio|"
+    r"持股|权益变动|增持|减持|回购|合股|拆股|并股|ADS比例|"
+    r"分红|派息|股息|增资|配股|并购|收购|"
     r"处罚|罚单|罚款|被罚|行政处罚|立案|退市|私有化|停牌|复牌)", re.I)
 
 # The floor at which the model's own push=false stops mattering. Set to the
-# push floor (4): "push_mode: all" should mean all, and any item that survived
-# the relevance, junk and freshness gates and was scored at/above the floor is
-# sent. Measured 2026-11-23: of 27 stored candidates the model vetoed 18, so a
-# twice-daily run delivered nothing on most days. The gates already removed the
-# profile pages, the 恒隆/TAS of mismatches and the price charts; the veto was
-# also removing real items - a PBOC fine, an earnings date, a 5% holder.
-VETO_MAX_IMPORTANCE = 4
+# push floor (5): "push_mode: all" should mean all, and any item that survived
+# the relevance, junk and freshness gates and was scored at/above 5 is sent.
+# Raising from 4 -> 5 (measured 2026-12-01) dropped 7/8 score-4 retail filler /
+# screener pushes while preserving every substantive score-5+ company item.
+VETO_MAX_IMPORTANCE = 5
 
 
 def push_decision_counts(enriched):
@@ -8712,42 +8931,40 @@ def push_decision_counts(enriched):
 # ---------------------------------------------------------------------------
 # Schedule guard
 # ---------------------------------------------------------------------------
-# THREE runs a day. Two are pinned to US market time and one to the CHINESE
-# news day, because this watchlist is covered by Chinese sources:
+# TWO runs a day (Mon-Fri), cutting free-tier API calls (Tavily, EXA, DeepSeek,
+# Google News) by 33% while keeping the two highest-alpha windows:
 #
 #   Run 1  00:00 ET -> 04:00 UTC (EDT) / 05:00 UTC (EST)
 #           = 12:00 / 13:00 Beijing, 05:00 / 06:00 Oslo. Reads the Chinese
-#           morning, so an item published at 09:00 Beijing does not wait 16
-#           hours for the next US-timed run.
+#           morning AND US after-hours filings from the previous close, so an
+#           item published at 09:00 Beijing does not wait for US open.
 #   Run 2  09:15 ET (15 min before the 9:30 open) -> 13:15 / 14:15 UTC
-#           = 22:15 Beijing - the end of the Chinese news day.
-#   Run 3  17:00 ET (one hour after the 16:00 close) -> 21:00 / 22:00 UTC
-#           = 06:00 Beijing - BEFORE the Chinese day starts. This is the run
-#           that produced nothing for 11 consecutive nights (measured
-#           2026-11-05 to 11-23): it can only catch US after-hours filings.
-#           It is kept for exactly that, but it is no longer the only overnight
-#           run.
+#           = 21:15 / 22:15 Beijing - the end of the Chinese news day and the
+#           US pre-market window (historically the #1 digest slot).
 #
-# All three are deliberately OUTSIDE DeepSeek's peak-pricing windows
+# (The old 17:00 ET / 06:00 Beijing slot was dropped: measured across 16 runs
+# it went 11 consecutive nights empty and contributed mostly duplicate/noise
+# items while consuming a full third of the API and Google News rate budget.)
+#
+# Both runs are deliberately OUTSIDE DeepSeek's peak-pricing windows
 # (01:00-04:00 / 06:00-10:00 UTC Mon-Fri, when tokens cost DOUBLE). Verified for
 # both DST seasons below (see _audit/test_schedule.py).
 #
 # cron fires at fixed UTC times and installs BOTH seasons' jobs (see
 # setup_cloud.sh); the guard below makes the out-of-season job an instant no-op,
-# so exactly three real runs happen per day.
-SCHEDULE_RUN_TIMES = (dtime(0, 0), dtime(9, 15), dtime(17, 0))
+# so exactly two real runs happen per day.
+SCHEDULE_RUN_TIMES = (dtime(0, 0), dtime(9, 15))
 SCHEDULE_TOLERANCE_MIN = 5
 
 # Label shown in the digest header so it is obvious WHICH run delivered it.
 SCHEDULE_LABELS = {
     dtime(0, 0): "china-morning",
     dtime(9, 15): "pre-open",
-    dtime(17, 0): "post-close",
 }
 
 
 def _run_label(now_et):
-    """'pre-open' / 'post-close' for a scheduled run time, else 'manual'."""
+    """'china-morning' / 'pre-open' for a scheduled run time, else 'manual'."""
     for target, label in SCHEDULE_LABELS.items():
         delta = abs((datetime.combine(now_et.date(), now_et.time())
                      - datetime.combine(now_et.date(), target)).total_seconds())
@@ -8767,7 +8984,7 @@ def _schedule_guard(now_et):
         if delta <= SCHEDULE_TOLERANCE_MIN * 60:
             return
     print(f"[{now_et.strftime('%Y-%m-%d %H:%M %Z')}] "
-          f"Outside scheduled times (00:00 / 9:15 / 17:00 ET) - skipping.")
+          f"Outside scheduled times (00:00 / 9:15 ET) - skipping.")
     sys.exit(0)
 
 
@@ -9379,7 +9596,7 @@ def main():
 
     print(f"[{start_time.strftime('%Y-%m-%d %H:%M %Z')}] Checking {len(tickers)} "
           f"ticker(s) for new news (sources: SEC, HKEX, YahooFinance, "
-          f"SeekingAlpha, GoogleNews, GoogleNewsZH, GoogleNewsSite, "
+          f"SeekingAlpha, Substack, GoogleNews, GoogleNewsZH, GoogleNewsSite, "
           f"Eastmoney, Guba, Eastmoney724, Sina724, Baidu, Tavily, "
           f"DeepSeekSearch, RSS)...")
 
@@ -9390,6 +9607,18 @@ def main():
         wire_cache["Eastmoney724"] = fetch_eastmoney_724()
     if src_on("sina_724"):
         wire_cache["Sina724"] = fetch_sina_724()
+    # Portfolio-wide Substack RSS feeds (config["substack_feeds"]): fetched
+    # ONCE per run and strictly matched against each ticker inside the loop, so
+    # following China-ADR Substack authors adds zero noise for unrelated posts.
+    substack_feed_cache = []
+    if src_on("substack"):
+        for feed_url in (config.get("substack_feeds") or []):
+            u = str(feed_url or "").strip()
+            if not u:
+                continue
+            res = fetch_rss(u, "PORTFOLIO", None, source="Substack", lang="en")
+            if res:
+                substack_feed_cache.extend(res)
     # Extra user keywords for the macro gate (config macro_keywords).
     macro_extra = [str(k) for k in (config.get("macro_keywords") or []) if str(k).strip()]
     # Per-ticker sector_watch candidates + drop counters for the run log.
@@ -9399,7 +9628,15 @@ def main():
     # gone quiet is visible instead of looking like a quiet news day.
     source_stats = {}
 
-    for ticker in tickers:
+    # Rotate ticker processing order deterministically per run so the last
+    # tickers in the list are not permanently disadvantaged if Google News
+    # rate-limits late in a run.
+    run_tickers = list(tickers)
+    if len(run_tickers) > 1:
+        rot = (start_time.timetuple().tm_yday + start_time.hour) % len(run_tickers)
+        run_tickers = run_tickers[rot:] + run_tickers[:rot]
+
+    for ticker in run_tickers:
         # The lookup step: pull the company profile (Chinese name, aliases,
         # subsidiaries like 分期乐/Fenqile) - discovering + populating the
         # lookup file if this ticker is new or stale. Isolated so one
@@ -9543,26 +9780,20 @@ def main():
 
         # 2) Chinese sources (the alpha) - require Chinese search terms.
         if zh_terms:
-            # Google News, Chinese editions (CN + HK merged, newest first).
+            # Google News, Chinese editions (OR-batched into ONE query per
+            # ticker to avoid Google News 429 rate-limit storms: previously 3
+            # terms x 2 editions = 6 requests/ticker triggered 55 failures on
+            # tail tickers CAAS/QFIN/LU/TIGR). HK edition is kept for dual/HK-
+            # listed names (QFIN 03660, LU 06623) and skipped for US-only names.
             if src_on("google_news_zh"):
-                # One query PER NAME, not one query with all names AND-joined.
-                # Google News treats space-separated terms as AND, so the old
-                # "陆金所 陆控 平安普惠 when:14d" only returned articles naming
-                # all three. Measured 2026-11-01, items per query:
-                #   LU 1 -> 19, QFIN 1 -> 7, LX 2 -> 13, CAAS 0 -> 41, TIGR 9 -> 25
-                # (3 terms x 2 editions, deduped by normalized title inside the
-                #  fetcher and by URL in the ingest gate.)
-                def _gnzh(sd, terms=zh_terms[:3]):
-                    collected, failed = [], 0
-                    for term in terms:
-                        res = fetch_google_news_zh(f"{term} when:14d", ticker, sd)
-                        if res is None:
-                            failed += 1
-                            continue
-                        collected.extend(res)
-                    if failed == len(terms):
-                        return None      # total failure: do not advance delta
-                    return collected
+                gnzh_editions = (GOOGLE_NEWS_EDITIONS_ZH
+                                 if (hk_code or ticker.endswith(".HK"))
+                                 else (GOOGLE_NEWS_EDITIONS_ZH[0],))
+
+                def _gnzh(sd, terms=zh_terms[:3], eds=gnzh_editions):
+                    q_terms = " OR ".join(f'"{t}"' if " " in t else t for t in terms)
+                    q = f"({q_terms}) when:14d" if len(terms) > 1 else f"{q_terms} when:14d"
+                    return fetch_google_news_zh(q, ticker, sd, editions=eds)
                 fetch_source("GoogleNewsZH", _gnzh, src_status("google_news_zh"))
 
             # Eastmoney search - one query per term (capped), already
@@ -9757,6 +9988,41 @@ def main():
                 lambda sd: fetch_rss(google_news_url(en_query, "en"), ticker, sd,
                                      source="GoogleNews", lang="en"),
                 src_status("google_news_en"))
+
+        # 3.2) Substack deep dives & research notes (free): combines a strict
+        #      `site:substack.com` query (discovering new authors) with native
+        #      `/feed` RSS posts from configured `substack_feeds` (zero Google
+        #      rate-limit cost). Strict relevance + homonym guards ensure only
+        #      genuine company posts survive (never Tencent Yuanbao AI or
+        #      unrelated posts from a followed author).
+        if src_on("substack"):
+            sub_q = substack_query_for_ticker(meta, en_terms, ticker)
+            if sub_q or substack_feed_cache:
+                def _substack(sd, q=sub_q, cache=substack_feed_cache, tk=ticker):
+                    out = []
+                    g_failed = False
+                    if q:
+                        res = fetch_rss(google_news_url(q, "en"), tk, sd,
+                                        source="Substack", lang="en")
+                        if res is None:
+                            g_failed = True
+                        else:
+                            out.extend(res)
+                    for r in cache:
+                        it = dict(r)
+                        it["ticker"] = tk
+                        it["source"] = "Substack"
+                        out.append(it)
+                    if g_failed and not out:
+                        return None
+                    return out
+                fetch_source(
+                    "Substack",
+                    _substack,
+                    src_status("substack", strict=True),
+                    since_override=datetime.now(EASTERN) - timedelta(days=14),
+                    max_age_hours_override=15 * 24,
+                    max_push_age_hours=7 * 24)
 
         # 3.5) Chinese fast-news wires (the real-time tape): one global fetch
         #      per wire per run, filtered here by this ticker's Chinese
@@ -10093,7 +10359,7 @@ def main():
         # Delivery state is deferred to persist_push_state() once we know which
         # sections Telegram accepted.
         pending["DIGEST"] = (enriched, pushed)
-        floor = _cfg_int(config, "push_min_importance", 4)
+        floor = _cfg_int(config, "push_min_importance", 5)
         max_digest = _cfg_int(config, "max_digest_items", 10)
         max_per_ticker = max(1, _cfg_int(config, "push_max_per_ticker", 2))
         print(f"  Pushing {len(pushed)} item(s) to Telegram "

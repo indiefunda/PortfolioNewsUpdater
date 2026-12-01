@@ -69,7 +69,7 @@ DEFAULT_CONFIG = {
     # digest while another name with real news gets nothing.
     "push_mode": "all",
     "push_min_score": 7,
-    "push_min_importance": 4,
+    "push_min_importance": 5,
     "push_max_per_ticker": 2,
     # Quiet-run heartbeat: a run that delivers nothing is indistinguishable from
     # a run that never happened, so after this many consecutive silent scheduled
@@ -139,6 +139,7 @@ DEFAULT_CONFIG = {
         "hkex": True,  # Official HKEX filings (prefix.do -> stockId -> titleSearchServlet)
         "yahoo_finance": True,  # Yahoo Finance per-ticker RSS (PR wires, earnings, Nasdaq notices)
         "seeking_alpha": True,  # Seeking Alpha per-ticker RSS (flashes, earnings, transcripts)
+        "substack": True,  # Substack search + configured portfolio substack_feeds RSS
         "google_news_zh": True,
         "google_news_site": True,  # official company websites (site: search)
         "google_news_macro": True,  # macro query (rate cuts / loan regulation)
@@ -169,6 +170,7 @@ DEFAULT_CONFIG = {
     #   subsidiaries_zh -> brands/subsidiaries (e.g. 分期乐, 桔子理财)
     "ticker_meta": {},
     "rss_feeds": {},
+    "substack_feeds": [],
 }
 DEFAULT_SECRETS = {
     "telegram_bot_token": "",
@@ -634,7 +636,7 @@ HTML = """<!DOCTYPE html>
     <button class="btn-ghost" onclick="copyWebUrl()">📋 Copy link</button>
     <span class="status" id="webAppUrl" style="margin-bottom:0;flex:1">—</span>
   </div>
-  <div class="sub">Searches SEC EDGAR (exact timestamps + 6-K/8-K exhibits), HKEX official filings, Chinese news (乐信/分期乐… via Google News zh, Eastmoney 股吧 &amp; 7x24 wires, DeepSeek Search, Tavily, official websites), and English ticker feeds (Yahoo Finance, Seeking Alpha, Google News, RSS) — entity-verifies, translates &amp; scores everything with AI, and pushes the top items to Telegram. Runs three times a day Mon–Fri at 00:00 ET (China morning), 09:15 ET (pre-open) &amp; 17:00 ET (post-close), auto-adjusted for DST.</div>
+  <div class="sub">Searches SEC EDGAR (exact timestamps + 6-K/8-K exhibits), HKEX official filings, Chinese news (乐信/分期乐… via Google News zh, Eastmoney 股吧 &amp; 7x24 wires, DeepSeek Search, Tavily, official websites), and English ticker feeds (Yahoo Finance, Seeking Alpha, Substack, Google News, RSS) — entity-verifies, translates &amp; scores everything with AI, and pushes the top items to Telegram. Runs twice a day Mon–Fri at 00:00 ET (China morning) &amp; 09:15 ET (pre-open), auto-adjusted for DST.</div>
   <div class="tabs" id="tabbar">
     <button class="tab" data-tab="scan" onclick="showTab('scan')">🔎 Deep search</button>
     <button class="tab" data-tab="setup" onclick="showTab('setup')">⚙️ Setup &amp; schedule</button>
@@ -747,8 +749,8 @@ HTML = """<!DOCTYPE html>
     </div>
     <div class="row">
       <div style="flex:1">
-        <label>Push floor (both modes, kills ⭐1–3 noise)</label>
-        <input id="pushMinImportance" type="number" min="1" max="10" value="4">
+        <label>Push floor (both modes, kills ⭐1–4 noise)</label>
+        <input id="pushMinImportance" type="number" min="1" max="10" value="5">
       </div>
       <div style="flex:1">
         <label>Max items per ticker per digest</label>
@@ -983,7 +985,7 @@ async function load(){
   // used to disagree (2 vs 3, 30 vs 15, 900 vs 850) can no longer drift.
   const dflt = d.defaults || {};
   $('pushMinScore').value = d.config.push_min_score || dflt.push_min_score || 7;
-  $('pushMinImportance').value = d.config.push_min_importance || dflt.push_min_importance || 4;
+  $('pushMinImportance').value = d.config.push_min_importance || dflt.push_min_importance || 5;
   $('pushMaxPerTicker').value = d.config.push_max_per_ticker || dflt.push_max_per_ticker || 2;
   $('webUrl').value = d.config.web_url || dflt.web_url || '';
   setWebUrl($('webUrl').value);
@@ -1155,7 +1157,7 @@ async function uploadConfig(){
       exa_api_key: secretValue('exaKey'), deepseek_api_key: secretValue('dsKey'),
       ticker_meta: tickerMeta,
       push_mode: $('pushMode').value, push_min_score: parseInt($('pushMinScore').value)||7,
-      push_min_importance: parseInt($('pushMinImportance').value)||4,
+      push_min_importance: parseInt($('pushMinImportance').value)||5,
       push_max_per_ticker: parseInt($('pushMaxPerTicker').value)||2,
       web_url: ($('webUrl').value||'').trim(),
       web_allowed_emails: ($('webEmails').value||'').trim(),
@@ -1547,7 +1549,7 @@ async function loadCron(){
   if(!c){ el.innerHTML='<span class="dot gray"></span><b>Could not reach server.</b>'; return; }
   const daemon = String(c.cron_daemon_active||'').trim();
   if(c.active === 'active'){
-    el.innerHTML = '<span class="dot green"></span><b>Schedule armed (2x daily, US market time).</b> Runs at 9:15 ET (15 min before the open) and 17:00 ET (1 hour after the close). Both are outside DeepSeek peak pricing; auto-adjusts for DST.<br><span style="color:var(--muted)">'+escapeHtml(c.cron_line||'')+'</span>';
+    el.innerHTML = '<span class="dot green"></span><b>Schedule armed (2x daily, Mon–Fri).</b> Runs at 00:00 ET (China morning) and 09:15 ET (15 min before the US open). Both are outside DeepSeek peak pricing; auto-adjusts for DST.<br><span style="color:var(--muted)">'+escapeHtml(c.cron_line||'')+'</span>';
   } else if(c.installed && daemon !== 'active'){
     // Jobs exist but cron cannot run them - say so instead of "not installed".
     el.innerHTML = '<span class="dot red"></span><b>Schedule installed but the cron daemon is '+escapeHtml(daemon||'not running')+'.</b> Fix on the server: <code>sudo systemctl enable --now cron</code><br><span style="color:var(--muted)">'+escapeHtml(c.cron_line||'')+'</span>';
@@ -2509,7 +2511,7 @@ class Handler(BaseHTTPRequestHandler):
                         emails.append(e)
                 cfg["web_allowed_emails"] = emails
             cfg["push_mode"] = data.get("push_mode", cfg.get("push_mode", "all"))
-            for key, default in (("push_min_score", 7), ("push_min_importance", 4),
+            for key, default in (("push_min_score", 7), ("push_min_importance", 5),
                                  ("push_max_per_ticker", DEFAULT_CONFIG["push_max_per_ticker"]),
                                  ("news_retention_days", 21),
                                  ("tavily_max_daily_searches",

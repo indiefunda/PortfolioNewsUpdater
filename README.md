@@ -5,26 +5,28 @@ A personal stock-news monitor that actually finds the news that matters for
 **ticker-scoped primary feeds** (**SEC EDGAR official JSON** with exact
 to-the-second filing timestamps and 6-K/8-K exhibit text, **official HKEX
 filings** for dual-listed ADRs like QFIN `03660.HK` / LU `06623.HK` and HK
-stocks, **Eastmoney 股吧/Guba**, **Yahoo Finance** & **Seeking Alpha** ticker
-RSS) with **Chinese-language search & wires** (per-name Google News zh-CN/HK,
-the **Eastmoney + Sina 7x24 real-time news wires**, **EXA neural search**,
-Tavily, and **DeepSeek Search** — DeepSeek's own Chinese index) using each
-company's **Chinese name, discovered brands, and subsidiaries** (e.g. LX →
-乐信/分期乐/Fenqile, plus their official websites). Everything found is stored
-in a small database, entity-verified, translated and scored with AI (with a
-"what this means" impact sentence), and only the most important items are pushed
-to Telegram — **three times a day, Monday to Friday**, timed for both markets:
-**00:00 ET** (the Chinese news morning — 12:00–13:00 Beijing), **09:15 ET**
-before the US open and **17:00 ET** an hour after the close, all deliberately
-placed **outside DeepSeek's peak-priced hours** so every AI call costs half
-price. (Weekends are skipped — cron is Mon–Fri.)
+stocks, **Eastmoney 股吧/Guba**, **Yahoo Finance**, **Seeking Alpha**, and
+**Substack** RSS/search) with **Chinese-language search & wires** (OR-batched
+Google News zh-CN/HK, the **Eastmoney + Sina 7x24 real-time news wires**, **EXA
+neural search**, Tavily, and **DeepSeek Search** — DeepSeek's own Chinese
+index) using each company's **Chinese name, discovered brands, and subsidiaries**
+(e.g. LX → 乐信/分期乐/Fenqile, plus their official websites). Everything found
+is stored in a small database, entity-verified, translated and scored with AI
+(with a "what this means" impact sentence), and only the most important items
+are pushed to Telegram — **twice a day, Monday to Friday**, timed for both
+markets: **00:00 ET** (the Chinese news morning — 12:00–13:00 Beijing, plus US
+after-hours filings) and **09:15 ET** (15 minutes before the US open / end of
+the Chinese news day), both deliberately placed **outside DeepSeek's
+peak-priced hours** so every AI call costs half price while staying comfortably
+within free API quotas. (Weekends are skipped — cron is Mon–Fri.)
 
 **Relevance first:** every item passes both mechanical company-mention /
 homonym guards (blocking collisions like South Korea's LX Semicon / LX Pantos
-for `LX` or surname "Lu" for `LU`, plus law-firm claim-farming and quote-page
-templates) **and** an AI entity-relevance check in ticker mode. Recycled
-coverage of an event you already have and cross-outlet copies of the same story
-are dropped or collapsed before they can reach you.
+for `LX`, Tencent's Yuanbao AI for `YB`, Hang Lung Properties for `CAAS`, or
+surname "Lu" for `LU`, plus law-firm class-action spam, forex-SEO clones, and
+quote-page templates) **and** an AI entity-relevance check in ticker mode.
+Recycled coverage of an event you already have and cross-outlet copies of the
+same story are dropped or collapsed before they can reach you.
 
 **Any watchlist, not just this one:** each ticker's Chinese name, English short
 form (including compound stems like `LexinFintech` → `Lexin`), discovered
