@@ -184,11 +184,13 @@ else
   # code used mv and then only checked that the file EXISTED, so it printed
   # "✅ Cron jobs installed" for a VM that would never run anything.
   USERNAME="$(id -un 2>/dev/null || echo root)"
-  printf '%s\n' "$SUMMER_LINES" | sed "s|^|$USERNAME |" | sudo tee /tmp/news-summer >/dev/null
-  printf '%s\n' "$WINTER_LINES" | sed "s|^|$USERNAME |" | sudo tee /tmp/news-winter >/dev/null
-  sudo install -o root -g root -m 0644 /tmp/news-summer /etc/cron.d/news-summer
-  sudo install -o root -g root -m 0644 /tmp/news-winter /etc/cron.d/news-winter
-  rm -f /tmp/news-summer /tmp/news-winter
+  TMPSUMMER="$("$MKTEMP")"
+  TMPWINTER="$("$MKTEMP")"
+  printf '%s\n' "$SUMMER_LINES" | sed -E "s|^(([^ ]+ +){5})|\\1$USERNAME |" > "$TMPSUMMER"
+  printf '%s\n' "$WINTER_LINES" | sed -E "s|^(([^ ]+ +){5})|\\1$USERNAME |" > "$TMPWINTER"
+  sudo install -o root -g root -m 0644 "$TMPSUMMER" /etc/cron.d/news-summer
+  sudo install -o root -g root -m 0644 "$TMPWINTER" /etc/cron.d/news-winter
+  rm -f "$TMPSUMMER" "$TMPWINTER"
   if sudo test -f /etc/cron.d/news-summer \
      && [ "$(sudo stat -c '%U' /etc/cron.d/news-summer 2>/dev/null)" = "root" ]; then
     echo "  ✅ Cron jobs installed (/etc/cron.d/, owned by root)."

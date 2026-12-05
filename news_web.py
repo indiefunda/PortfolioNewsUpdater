@@ -256,7 +256,7 @@ __HOSTED_HEAD__
 <body>
 <header>
   <h1>Portfolio news</h1>
-  <div class="sub" id="stats">Loading…</div>
+  <div class="sub"><span id="stats">Loading…</span><span id="auth-controls"></span></div>
   <div class="filters">
     <input class="wide" type="search" id="q" placeholder="Search title or summary…" autocomplete="off">
     <select id="ticker"><option value="">All tickers</option></select>
@@ -371,7 +371,7 @@ function match(it){
   if (F.q){
     var hay = ((it.title || '') + ' ' + (it.title_raw || '') + ' ' +
                (it.summary || '')).toLowerCase();
-    if (hay.indexOf(F.q) === -1) return false;
+    if (hay.indexOf(String(F.q).toLowerCase()) === -1) return false;
   }
   return true;
 }
@@ -481,8 +481,8 @@ window.__glSetData = function(data){
   META.generated_at = (data && data.generated_at) || '';
 
   var sel = document.getElementById('ticker');
-  var have = {};
-  Array.prototype.forEach.call(sel.options, function(o){ have[o.value] = 1; });
+  while (sel.options.length > 1) sel.remove(1);
+  var have = {'': 1};
   var tickers = (data && data.tickers) || [];
   var configured = (data && data.configured_tickers) || [];
   if (!tickers.length){
@@ -504,22 +504,32 @@ window.__glSetData = function(data){
   }
   tickers.forEach(function(t){
     if (have[t]) return;
+    have[t] = 1;
     var o = document.createElement('option');
     o.value = t;
     o.textContent = isOldHolding(t) ? (t + ' (old)') : t;
     sel.appendChild(o);
   });
 
-  if (!WIRED){ loadFilters(); applyUrlParams(); wire(); WIRED = true; }
+  if (!WIRED){ loadFilters(); applyUrlParams(); }
   sanitizeFilters();
+  if (!WIRED){ wire(); WIRED = true; }
+  else { syncFilterControls(); }
   applyFilters();
 };
+
+function syncFilterControls(){
+  ['q','ticker','status','minImp','sentiment','sort'].forEach(function(id){
+    var el = document.getElementById(id);
+    if (el) el.value = String(F[id]);
+  });
+}
 
 function wire(){
   var ids = ['q','ticker','status','minImp','sentiment','sort'];
   ids.forEach(function(id){
     var el = document.getElementById(id);
-    el.value = F[id];
+    el.value = String(F[id]);
     var ev = (id === 'q') ? 'input' : 'change';
     el.addEventListener(ev, function(){
       F[id] = (id === 'minImp') ? parseInt(el.value,10) || 0 : el.value;
@@ -785,9 +795,10 @@ def sync_firestore(db_path, project, dry_run=False, reconcile=False):
             "name": f"projects/{project}/databases/(default)/documents/news/{key}",
             "fields": _fs_fields(it)}})
     # Keys starting with "_" are manifest bookkeeping, not row ids.
+    delete_ids = {k for k in previous
+                  if not str(k).startswith("_") and k not in wanted}
     deletes = [{"delete": f"projects/{project}/databases/(default)/documents/news/{k}"}
-               for k in previous
-               if not str(k).startswith("_") and k not in wanted]
+               for k in sorted(delete_ids)]
 
     # One tiny meta doc so the page can tell whether its cache is stale with a
     # single read instead of re-fetching every row on every visit. It also
@@ -835,21 +846,31 @@ def sync_firestore(db_path, project, dry_run=False, reconcile=False):
         print("  [firebase] --dry-run: nothing sent.")
         return len(writes), len(deletes), unchanged
 
-    if not writes and not deletes:
+    if not writes and not deletes and not reconcile:
         print("  [firebase] already in sync.")
         return 0, 0, unchanged
     import requests
     token = _fs_token()
     if reconcile:
         existing = set(_fs_list_news_ids(project, token))
-        orphans = sorted(existing - set(wanted))
+        # Exclude IDs already queued for deletion from the manifest diff:
+        # Firestore :commit rejects duplicate operations on the same document.
+        orphans = sorted(existing - set(wanted) - delete_ids)
         if orphans:
             print(f"  [firebase] reconcile: {len(orphans)} document(s) no longer "
                   f"in news.db -> delete")
             deletes.extend({"delete": f"projects/{project}/databases/(default)/"
                                       f"documents/news/{k}"} for k in orphans)
+            if not meta_changed:
+                meta["generated_at"] = datetime.now(EASTERN).strftime("%Y-%m-%d %H:%M:%S %Z")
+                writes.append({"update": {
+                    "name": f"projects/{project}/databases/(default)/documents/meta/status",
+                    "fields": {k: _fs_value(v) for k, v in meta.items()}}})
         else:
             print("  [firebase] reconcile: no orphaned documents.")
+    if not writes and not deletes:
+        print("  [firebase] already in sync.")
+        return 0, 0, unchanged
     url = FS_BASE.format(project=project) + ":commit"
     ops = writes + deletes
     sent = 0

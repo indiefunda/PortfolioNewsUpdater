@@ -185,7 +185,13 @@ if (!cfg || !cfg.apiKey) {
                          configured_tickers: configured });
   }
 
+  function authControlsEl() {
+    return document.getElementById('auth-controls') || statsEl().parentNode || statsEl();
+  }
+
   onAuthStateChanged(auth, async (user) => {
+    const ctrl = document.getElementById('auth-controls');
+    if (ctrl) ctrl.textContent = '';
     if (!user) {
       gate(
         '<p>Sign in to read the archive.</p>' +
@@ -217,9 +223,13 @@ if (!cfg || !cfg.apiKey) {
       }
     }
 
-    // A small sign-out affordance; the header is otherwise unchanged.
-    const sub = statsEl();
+    // A small sign-out affordance; mounted outside #stats so updateStats()
+    // cannot overwrite it when filters change.
+    const host = authControlsEl();
+    const existing = document.getElementById('gl-signout');
+    if (existing) existing.remove();
     const out = document.createElement('a');
+    out.id = 'gl-signout';
     out.href = '#';
     out.textContent = ' sign out';
     out.style.marginLeft = '8px';
@@ -230,6 +240,6 @@ if (!cfg || !cfg.apiKey) {
       try { localStorage.removeItem(CACHE_KEY); } catch (e) {}
       signOut(auth);
     });
-    sub.appendChild(out);
+    host.appendChild(out);
   });
 }

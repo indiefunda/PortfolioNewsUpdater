@@ -23,14 +23,14 @@ def web_url():
     """The site address: web_url.txt first (one line, easy to read), then the
     config's web_url key. Empty string when neither has one."""
     try:
-        with open(URL_FILE, encoding="utf-8") as fh:
-            url = fh.read().strip().lstrip("\ufeff").strip()
+        with open(URL_FILE, encoding="utf-8-sig") as fh:
+            url = fh.read().strip()
         if url:
             return url
     except OSError:
         pass
     try:
-        with open(CONFIG_FILE, encoding="utf-8") as fh:
+        with open(CONFIG_FILE, encoding="utf-8-sig") as fh:
             return str(json.load(fh).get("web_url") or "").strip()
     except Exception:
         return ""

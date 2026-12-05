@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import urllib.request
+import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -187,18 +188,20 @@ DEFAULT_SECRETS = {
 SECRET_KEYS = tuple(DEFAULT_SECRETS.keys())
 SECRET_MASK = "__KEEP__"
 
-# Endpoints that CHANGE something. They are POST-only and Origin-checked so a
-# random web page you visit cannot trigger them with <img src="..."> or a form.
-POST_ONLY_API = ("/api/upload", "/api/delete_news", "/api/auth_code")
-# Endpoints kept for backwards compatibility with older panel builds that issue
-# them as GET; they are refused unless the request is same-origin (see
-# _origin_ok), which is what actually blocks the CSRF/DNS-rebinding vector.
-MUTATING_API = ("/api/auth", "/api/create_vm", "/api/run_now", "/api/purge_junk",
-                "/api/purge_duplicates", "/api/regroup_events",
-                "/api/rediscover")
+# Endpoints that CHANGE something or trigger remote actions. All are POST-only
+# with JSON Content-Type and Origin checks so a foreign page cannot trigger them
+# via <img src="..."> or a cross-site HTML form.
+POST_ONLY_API = (
+    "/api/upload", "/api/delete_news", "/api/auth_code",
+    "/api/auth", "/api/create_vm", "/api/run_now", "/api/purge_junk",
+    "/api/purge_duplicates", "/api/regroup_events", "/api/rediscover",
+    "/api/adhoc_scan", "/api/translate", "/api/translate_stored",
+)
+MUTATING_API = POST_ONLY_API
 
 
 _READ_ERRORS = {}
+_READ_ERR_LOCK = threading.Lock()
 
 
 def _read_json(path, default):
@@ -212,18 +215,37 @@ def _read_json(path, default):
     show it and the UI can disable Upload.
     """
     if not os.path.exists(path):
+        with _READ_ERR_LOCK:
+            _READ_ERRORS.pop(path, None)
         return default
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
-            return json.load(f)
+            data = json.load(f)
     except Exception as exc:
-        _READ_ERRORS[path] = str(exc)
+        with _READ_ERR_LOCK:
+            _READ_ERRORS[path] = str(exc)
         return default
+    if isinstance(default, dict) and not isinstance(data, dict):
+        with _READ_ERR_LOCK:
+            _READ_ERRORS[path] = f"expected a JSON object, got {type(data).__name__}"
+        return default
+    with _READ_ERR_LOCK:
+        _READ_ERRORS.pop(path, None)
+    return data
+
+
+def _current_read_errors():
+    with _READ_ERR_LOCK:
+        return {os.path.basename(p): msg
+                for p, msg in _READ_ERRORS.items()
+                if p in (CONFIG_FILE, SECRETS_FILE)}
 
 
 # Serialises read-modify-write of config/secrets. ThreadingHTTPServer serves
 # each request in its own thread, so two Upload clicks could interleave.
 CONFIG_LOCK = threading.Lock()
+_AUTH_LOCK = threading.Lock()
+_AUTH_SESSION = None
 
 
 def _write_json(path, data):
@@ -289,7 +311,6 @@ def write_web_url_file(url, base_dir=None):
 # gcloud helpers
 # ---------------------------------------------------------------------------
 GCLOUD_CANDIDATES = [
-    "gcloud",
     r"$USERPROFILE\AppData\Local\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd",
     r"$USERPROFILE\AppData\Local\Google\Cloud SDK\google-cloud-sdk\bin\gcloud",
     r"C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd",
@@ -304,11 +325,15 @@ def _find_gcloud():
     localappdata = os.environ.get("LOCALAPPDATA", "")
     userprofile = os.environ.get("USERPROFILE", "")
     for cand in GCLOUD_CANDIDATES:
-        if cand.startswith("$LOCALAPPDATA") and localappdata:
+        if cand.startswith("$LOCALAPPDATA"):
+            if not localappdata:
+                continue
             cand = cand.replace("$LOCALAPPDATA", localappdata)
-        if cand.startswith("$USERPROFILE") and userprofile:
+        if cand.startswith("$USERPROFILE"):
+            if not userprofile:
+                continue
             cand = cand.replace("$USERPROFILE", userprofile)
-        if cand and os.path.exists(cand):
+        if cand and os.path.isfile(cand):
             return cand
     return None
 
@@ -344,7 +369,7 @@ def _kill_process_tree(proc):
         pass
 
 
-def run_gcloud(args, timeout=120, stdin_devnull=False):
+def run_gcloud(args, timeout=120, stdin_devnull=False, input_text=None):
     """
     Run gcloud and capture its output, bounding the call by `timeout`.
 
@@ -362,11 +387,13 @@ def run_gcloud(args, timeout=120, stdin_devnull=False):
     if not gcloud:
         return False, "", "gcloud not found. Install the Google Cloud CLI."
     cmd = [gcloud] + args
+    stdin_arg = (subprocess.PIPE if input_text is not None
+                 else (subprocess.DEVNULL if stdin_devnull else None))
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-            stdin=subprocess.DEVNULL if stdin_devnull else None,
+            stdin=stdin_arg,
             start_new_session=(os.name != "nt"),
         )
     except FileNotFoundError:
@@ -375,7 +402,7 @@ def run_gcloud(args, timeout=120, stdin_devnull=False):
         # e.g. the interpreter could not spawn the process at all
         return False, "", f"Could not run gcloud: {exc}"
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(input=input_text, timeout=timeout)
         return proc.returncode == 0, out or "", err or ""
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc)
@@ -473,11 +500,13 @@ def ensure_vm_running(zone):
 def get_vm_home(zone):
     ok, home, _ = run_gcloud([
         "compute", "ssh", "--zone", zone, VM_NAME,
-        "--command", "echo $HOME", "--quiet"], timeout=60)
-    if ok and home.strip():
-        return home.strip()
-    user = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
-    return f"/home/{user}"
+        "--command", "printf '%s\\n' \"$HOME\"", "--quiet"], timeout=60)
+    if ok and home:
+        for line in reversed(home.splitlines()):
+            cand = line.strip()
+            if re.fullmatch(r"/[A-Za-z0-9._/\-]+", cand):
+                return cand
+    return ""
 
 
 def fetch_vm_run_history():
@@ -487,10 +516,9 @@ def fetch_vm_run_history():
     zone = find_vm_zone()
     if not zone:
         return [], "No server found."
-    home = get_vm_home(zone)
     ok, out, err = run_gcloud([
         "compute", "ssh", "--zone", zone, VM_NAME,
-        "--command", f"cat {home}/news_run_history.json 2>/dev/null || echo '[]'",
+        "--command", "cat ~/news_run_history.json 2>/dev/null || echo '[]'",
         "--quiet"], timeout=60)
     if not ok:
         return [], (err or out or "Could not read the run history.").strip()[:300]
@@ -514,15 +542,18 @@ def fetch_vm_cron_status():
         return None
     ok_active, active, _ = run_gcloud([
         "compute", "ssh", "--zone", zone, VM_NAME,
-        "--command", "systemctl is-active cron 2>/dev/null || echo 'inactive'",
+        "--command", "systemctl is-active cron 2>/dev/null || true",
         "--quiet"], timeout=60)
-    cron_active = active.strip() if ok_active else "unknown"
     ok, out, _ = run_gcloud([
         "compute", "ssh", "--zone", zone, VM_NAME,
-        "--command", ("crontab -l 2>/dev/null | grep -F news_updater; "
+        "--command", ("crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -F news_updater; "
                       "sudo cat /etc/cron.d/news-summer /etc/cron.d/news-winter "
-                      "2>/dev/null | grep -F news_updater; true"),
+                      "2>/dev/null | grep -v '^[[:space:]]*#' | grep -F news_updater; true"),
         "--quiet"], timeout=60)
+    if not ok_active and not ok:
+        return None
+    active_lines = [ln.strip() for ln in (active or "").splitlines() if ln.strip()]
+    cron_active = (active_lines[-1] if active_lines else "inactive") if ok_active else "unknown"
     cron_line = out.strip() if ok else ""
     installed = bool(cron_line)
     daemon_ok = cron_active == "active"
@@ -894,20 +925,39 @@ function initTabs(){
   if(!document.getElementById('pane-'+want)) want = 'scan';
   showTab(want);
 }
+// Newline as a character code, NOT an escape sequence (triple-quoted Python string).
+const NL = String.fromCharCode(10);
 function showMsg(t, type){ const m=$('msg'); m.textContent=t; m.className='msg '+type;
-  setTimeout(()=>{ m.className='msg'; }, 8000); }
+  if(typeof clearTimeout === 'function') clearTimeout(window._msgTimer);
+  window._msgTimer = setTimeout(()=>{ m.className='msg'; }, 8000); }
+function numVal(v, dflt){
+  if(v === undefined || v === null || v === '') return dflt;
+  const n = Number(v);
+  return isNaN(n) ? dflt : n;
+}
+function intField(id, dflt){
+  const el = $(id);
+  const raw = el ? String(el.value).trim() : '';
+  if(raw === '') return dflt;
+  const n = parseInt(raw, 10);
+  return isNaN(n) ? dflt : n;
+}
+function errText(e, fallback){
+  return String((e && e.message) ? e.message : (e || fallback || 'request failed'));
+}
 
 // The web-app link lives in the config (web_url) and in web_url.txt. These keep
 // it one click away instead of buried among ~40 config keys.
 let WEB_URL = '';
 function setWebUrl(u){
-  WEB_URL = String(u || '').trim();
+  const raw = String(u || '').trim();
+  WEB_URL = safeHref(raw);
   const b = $('webAppBtn');
   if (b) b.disabled = !WEB_URL;
-  $('webAppUrl').textContent = WEB_URL || 'No web app link set - add it in the Configuration tab (Web view URL), or in config_local.json as the first key';
+  $('webAppUrl').textContent = WEB_URL || (raw ? 'Invalid web app URL (must start with http:// or https://)' : 'No web app link set - add it in the Configuration tab (Web view URL), or in config_local.json as the first key');
 }
 function openWebApp(){
-  if (!WEB_URL){ showMsg('No web app link set yet - paste it into Configuration -> Web view URL.','err'); return; }
+  if (!WEB_URL || !safeHref(WEB_URL)){ showMsg('No valid http(s) web app link set yet - paste it into Configuration -> Web view URL.','err'); return; }
   window.open(WEB_URL, '_blank', 'noopener');
 }
 function copyWebUrl(){
@@ -984,31 +1034,31 @@ async function load(){
   // Defaults come from the server's DEFAULT_CONFIG, so the three places that
   // used to disagree (2 vs 3, 30 vs 15, 900 vs 850) can no longer drift.
   const dflt = d.defaults || {};
-  $('pushMinScore').value = d.config.push_min_score || dflt.push_min_score || 7;
-  $('pushMinImportance').value = d.config.push_min_importance || dflt.push_min_importance || 5;
-  $('pushMaxPerTicker').value = d.config.push_max_per_ticker || dflt.push_max_per_ticker || 2;
+  $('pushMinScore').value = numVal(d.config.push_min_score, numVal(dflt.push_min_score, 7));
+  $('pushMinImportance').value = numVal(d.config.push_min_importance, numVal(dflt.push_min_importance, 5));
+  $('pushMaxPerTicker').value = numVal(d.config.push_max_per_ticker, numVal(dflt.push_max_per_ticker, 2));
   $('webUrl').value = d.config.web_url || dflt.web_url || '';
   setWebUrl($('webUrl').value);
   const emails = d.config.web_allowed_emails || [];
   $('webEmails').value = Array.isArray(emails) ? emails.join(', ') : String(emails || '');
-  $('retentionDays').value = d.config.news_retention_days || dflt.news_retention_days || 21;
-  $('tavilyDaily').value = d.config.tavily_max_daily_searches || dflt.tavily_max_daily_searches || 30;
-  $('tavilyMonthly').value = d.config.tavily_max_monthly_searches || dflt.tavily_max_monthly_searches || 900;
-  $('tavilyMinFree').value = d.config.tavily_min_free_items || dflt.tavily_min_free_items || 4;
-  window._exaDaily = d.config.exa_max_daily_searches || dflt.exa_max_daily_searches || 32;
-  window._exaMonthly = d.config.exa_max_monthly_searches || dflt.exa_max_monthly_searches || 980;
-  $('deepseekDaily').value = d.config.deepseek_max_daily_searches || dflt.deepseek_max_daily_searches || 100;
-  $('deepseekMonthly').value = d.config.deepseek_max_monthly_searches || dflt.deepseek_max_monthly_searches || 2000;
-  window._dsDaily = parseInt($('deepseekDaily').value) || 100;
-  window._dsMonthly = parseInt($('deepseekMonthly').value) || 2000;
+  $('retentionDays').value = numVal(d.config.news_retention_days, numVal(dflt.news_retention_days, 21));
+  $('tavilyDaily').value = numVal(d.config.tavily_max_daily_searches, numVal(dflt.tavily_max_daily_searches, 30));
+  $('tavilyMonthly').value = numVal(d.config.tavily_max_monthly_searches, numVal(dflt.tavily_max_monthly_searches, 900));
+  $('tavilyMinFree').value = numVal(d.config.tavily_min_free_items, numVal(dflt.tavily_min_free_items, 4));
+  window._exaDaily = numVal(d.config.exa_max_daily_searches, numVal(dflt.exa_max_daily_searches, 32));
+  window._exaMonthly = numVal(d.config.exa_max_monthly_searches, numVal(dflt.exa_max_monthly_searches, 980));
+  $('deepseekDaily').value = numVal(d.config.deepseek_max_daily_searches, numVal(dflt.deepseek_max_daily_searches, 100));
+  $('deepseekMonthly').value = numVal(d.config.deepseek_max_monthly_searches, numVal(dflt.deepseek_max_monthly_searches, 2000));
+  window._dsDaily = intField('deepseekDaily', 100);
+  window._dsMonthly = intField('deepseekMonthly', 2000);
   // These have no input in the form, but they are real settings: carry the
   // current values through the upload so they are not silently reset.
-  window._lookback = d.config.initial_lookback_hours || dflt.initial_lookback_hours || 24;
-  window._maxItems = d.config.max_items_per_run || dflt.max_items_per_run || 40;
-  window._maxDigest = d.config.max_digest_items || dflt.max_digest_items || 10;
+  window._lookback = numVal(d.config.initial_lookback_hours, numVal(dflt.initial_lookback_hours, 24));
+  window._maxItems = numVal(d.config.max_items_per_run, numVal(dflt.max_items_per_run, 40));
+  window._maxDigest = numVal(d.config.max_digest_items, numVal(dflt.max_digest_items, 10));
   // Carried through so an upload does not silently reset a hand-tuned value
   // (the server preserves keys it is not sent; this used to be hardcoded 30).
-  window._refreshDays = d.config.lookup_refresh_days || dflt.lookup_refresh_days || 30;
+  window._refreshDays = numVal(d.config.lookup_refresh_days, numVal(dflt.lookup_refresh_days, 30));
   const readErrors = d.read_errors || {};
   if (Object.keys(readErrors).length){
     // The file EXISTS but could not be parsed. Every field below is blank as a
@@ -1037,7 +1087,12 @@ const _loaded = {};
 function once(key, fn){
   if(_loaded[key]) return;
   _loaded[key] = true;
-  try { fn(); } catch(e) { _loaded[key] = false; }
+  try {
+    const res = fn();
+    if(res && typeof res.catch === 'function'){
+      res.catch(() => { _loaded[key] = false; });
+    }
+  } catch(e) { _loaded[key] = false; }
 }
 function reload(key, fn){ _loaded[key] = true; fn(); }
 
@@ -1053,7 +1108,12 @@ function fillSecret(id, value){
   // flag, emptying a masked field returned the mask again, so a leaked token
   // could never be cleared from the panel.
   el.dataset.dirty = '';
-  el.oninput = function(){ el.dataset.dirty = '1'; };
+  el.oninput = function(){
+    el.dataset.dirty = '1';
+    if (el.dataset.saved === '1' && !el.value.trim()) {
+      el.placeholder = '⚠️ will clear saved key on upload (reload to keep)';
+    }
+  };
 }
 function secretValue(id){
   const el = $(id);
@@ -1076,21 +1136,29 @@ function pushModeChanged(){
 }
 
 async function refreshStatus(){
-  const d = await api('/api/status');
+  let d;
+  try { d = await api('/api/status'); }
+  catch(e){
+    $('authStatus').innerHTML = '<span class="dot red"></span><b>Status check failed:</b> '+escapeHtml(errText(e));
+    $('vmStatus').textContent = '—';
+    throw e;
+  }
   const a = $('authStatus');
   if(!d.gcloud){ a.innerHTML='<span class="dot red"></span><b>Google CLI not installed.</b>'; }
-  else if(d.auth.authed){ a.innerHTML='<span class="dot green"></span><b>Connected as:</b> '+(d.auth.account||'?'); }
+  else if(d.auth && d.auth.authed){ a.innerHTML='<span class="dot green"></span><b>Connected as:</b> '+escapeHtml(d.auth.account||'?'); }
   else { a.innerHTML='<span class="dot gray"></span><b>Not connected.</b>'; }
   const v = $('vmStatus');
   if(d.vm === null){ v.textContent = '— (create your free server below)'; }
-  else { v.innerHTML = '<span class="dot '+(d.vm==='RUNNING'?'green':'gray')+'"></span><b>Server status:</b> '+d.vm; }
+  else { v.innerHTML = '<span class="dot '+(d.vm==='RUNNING'?'green':'gray')+'"></span><b>Server status:</b> '+escapeHtml(d.vm); }
 }
 
 async function authGoogle(){
   showMsg('Starting Google login...','ok');
   $('authFlow').style.display = 'none';
-  const d = await api('/api/auth', {});
-  if(d.authed){ showMsg('✅ Already connected'+(d.account?' as '+d.account:''),'ok'); refreshStatus(); return; }
+  let d;
+  try { d = await api('/api/auth', {}); }
+  catch(e){ showMsg('❌ '+errText(e, 'Could not start login'), 'err'); return; }
+  if(d.authed){ showMsg('✅ Already connected'+(d.account?' as '+d.account:''),'ok'); refreshStatus().catch(()=>{}); return; }
   if(d.url){
     $('authUrl').value = d.url;
     $('authFlow').style.display = 'block';
@@ -1104,18 +1172,22 @@ async function submitAuthCode(){
   const code = ($('authCode').value || '').trim();
   if(!code){ showMsg('Paste the verification code first.','err'); return; }
   showMsg('Finishing login...','ok');
-  const d = await api('/api/auth_code', {code});
+  let d;
+  try { d = await api('/api/auth_code', {code}); }
+  catch(e){ showMsg('❌ '+errText(e, 'login failed'), 'err'); return; }
   if(d.ok){ showMsg('✅ Connected'+(d.account?' as '+d.account:''),'ok'); $('authFlow').style.display='none'; }
   else { showMsg('❌ '+(d.error||'login failed'),'err'); }
-  refreshStatus();
+  refreshStatus().catch(()=>{});
 }
 
 async function createVM(){
   showMsg('Creating/updating your free server...','ok');
-  const d = await api('/api/create_vm', {});
-  $('log').textContent = d.output || '';
-  showMsg(d.ok ? '✅ Server ready!' : '❌ '+d.error, d.ok?'ok':'err');
-  refreshStatus(); }
+  let d;
+  try { d = await api('/api/create_vm', {}); }
+  catch(e){ d = { ok:false, error:errText(e, 'create VM failed'), output:'' }; }
+  $('log').textContent = d.output || d.error || '';
+  showMsg(d.ok ? '✅ Server ready!' : '❌ '+(d.error||'create VM failed'), d.ok?'ok':'err');
+  refreshStatus().catch(()=>{}); }
 
 async function uploadConfig(){
   if (window._configBroken){
@@ -1124,6 +1196,15 @@ async function uploadConfig(){
   }
   if (!tickers.length){
     showMsg('Add at least one ticker before uploading (an empty watchlist is refused).', 'err');
+    return;
+  }
+  const secretIds = [['token','Telegram bot token'],['chatid','Telegram chat ID'],
+    ['aikey','AI API key'],['tavilyKey','Tavily API key'],
+    ['exaKey','EXA API key'],['dsKey','DeepSeek API key']];
+  const clearing = secretIds.filter(([id]) => $(id).dataset.saved === '1' && secretValue(id) === '')
+    .map(([,lbl]) => lbl);
+  if (clearing.length && !confirm('You cleared saved secret(s): ' + clearing.join(', ')
+      + '.' + NL + NL + 'Continue and erase them? (Cancel to keep your saved keys.)')) {
     return;
   }
   let tickerMeta = {};
@@ -1146,39 +1227,50 @@ async function uploadConfig(){
   const el0 = $('uploadStatus');
   if(el0) el0.textContent = '⏳ Uploading to the server…';
   showMsg('Uploading to server...','ok');
+  const sentSecrets = {
+    token: secretValue('token'), chatid: secretValue('chatid'),
+    aikey: secretValue('aikey'), tavilyKey: secretValue('tavilyKey'),
+    exaKey: secretValue('exaKey'), dsKey: secretValue('dsKey'),
+  };
   let d;
   try {
     d = await api('/api/upload', {
       tickers, enabled: $('enabledToggle').checked,
       ai_provider: $('aiProvider').value, ai_model: $('aiModel').value.trim(),
       ai_base_url: $('aiBase').value.trim(),
-      telegram_bot_token: secretValue('token'), telegram_chat_id: secretValue('chatid'),
-      ai_api_key: secretValue('aikey'), tavily_api_key: secretValue('tavilyKey'),
-      exa_api_key: secretValue('exaKey'), deepseek_api_key: secretValue('dsKey'),
+      telegram_bot_token: sentSecrets.token, telegram_chat_id: sentSecrets.chatid,
+      ai_api_key: sentSecrets.aikey, tavily_api_key: sentSecrets.tavilyKey,
+      exa_api_key: sentSecrets.exaKey, deepseek_api_key: sentSecrets.dsKey,
       ticker_meta: tickerMeta,
-      push_mode: $('pushMode').value, push_min_score: parseInt($('pushMinScore').value)||7,
-      push_min_importance: parseInt($('pushMinImportance').value)||5,
-      push_max_per_ticker: parseInt($('pushMaxPerTicker').value)||2,
+      push_mode: $('pushMode').value, push_min_score: intField('pushMinScore', 7),
+      push_min_importance: intField('pushMinImportance', 5),
+      push_max_per_ticker: intField('pushMaxPerTicker', 2),
       web_url: ($('webUrl').value||'').trim(),
       web_allowed_emails: ($('webEmails').value||'').trim(),
-      news_retention_days: parseInt($('retentionDays').value)||21,
-      tavily_max_daily_searches: parseInt($('tavilyDaily').value)||30,
-      tavily_max_monthly_searches: parseInt($('tavilyMonthly').value)||900,
-      tavily_min_free_items: parseInt($('tavilyMinFree').value)||4,
-      deepseek_max_daily_searches: parseInt($('deepseekDaily').value)||100,
-      deepseek_max_monthly_searches: parseInt($('deepseekMonthly').value)||2000,
-      initial_lookback_hours: window._lookback || undefined,
-      max_items_per_run: window._maxItems || undefined,
-      max_digest_items: window._maxDigest || undefined,
-      lookup_refresh_days: window._refreshDays || undefined,
+      news_retention_days: intField('retentionDays', 21),
+      tavily_max_daily_searches: intField('tavilyDaily', 30),
+      tavily_max_monthly_searches: intField('tavilyMonthly', 900),
+      tavily_min_free_items: intField('tavilyMinFree', 4),
+      deepseek_max_daily_searches: intField('deepseekDaily', 100),
+      deepseek_max_monthly_searches: intField('deepseekMonthly', 2000),
+      initial_lookback_hours: window._lookback != null ? window._lookback : undefined,
+      max_items_per_run: window._maxItems != null ? window._maxItems : undefined,
+      max_digest_items: window._maxDigest != null ? window._maxDigest : undefined,
+      lookup_refresh_days: window._refreshDays != null ? window._refreshDays : undefined,
     });
   } catch(e) {
-    d = { ok:false, error:String(e && e.message ? e.message : e) };
+    d = { ok:false, error:errText(e) };
   } finally {
     clearInterval(tick);
     if(btn){ btn.disabled = false; btn.textContent = label || '🚀 Upload config to server'; }
   }
   const secs = Math.round((Date.now() - started) / 1000);
+  if(d.ok || d.saved_locally){
+    for(const [id] of secretIds){
+      const sv = sentSecrets[id];
+      fillSecret(id, sv ? SECRET_MASK : '');
+    }
+  }
   writeLog(d.output || d.error || '');
   setWebUrl($('webUrl').value);
   const st = $('uploadStatus');
@@ -1188,7 +1280,7 @@ async function uploadConfig(){
       : '❌ Upload failed after ' + secs + 's: ' + (d.error || 'unknown error');
   }
   showMsg(d.ok ? '✅ Config uploaded!' : '❌ '+(d.error||'upload failed'), d.ok?'ok':'err');
-  loadCron(); loadNews(); }
+  loadCron().catch(()=>{}); loadNews().catch(()=>{}); }
 
 // The upload and the run buttons are reachable from two tabs; the output goes to
 // whichever log boxes exist so the user never has to hunt in another tab.
@@ -1202,13 +1294,16 @@ function configTabVisible(){
 }
 
 async function loadUsage(){
-  const d = await api('/api/tavily');
+  let d;
+  try { d = await api('/api/tavily'); }
+  catch(e){ $('tavilyUsage').textContent = 'Usage: ❌ '+errText(e); throw e; }
   if(!d.ok){ $('tavilyUsage').textContent = 'Usage: ❌ '+(d.error||'?'); return; }
   const u = d.usage || {};
   const tv = u.tavily || {}, ex = u.exa || {}, ds = u.deepseek || {};
-  const td = $('tavilyDaily').value || 15, tm = $('tavilyMonthly').value || 850;
-  const ed = window._exaDaily || 32, em = window._exaMonthly || 980; // EXA caps (from your config)
-  const dd = window._dsDaily || 100, dm = window._dsMonthly || 2000;
+  const td = intField('tavilyDaily', 30), tm = intField('tavilyMonthly', 900);
+  const ed = numVal(window._exaDaily, 32), em = numVal(window._exaMonthly, 980); // EXA caps (from your config)
+  const dd = intField('deepseekDaily', numVal(window._dsDaily, 100));
+  const dm = intField('deepseekMonthly', numVal(window._dsMonthly, 2000));
   $('tavilyUsage').textContent = 'Tavily: '+(tv.count||0)+'/'+td+' today · '+(tv.month_count||0)+'/'+tm+' mo ('+(tm?Math.round(100*(tv.month_count||0)/tm):0)+'% used)'
     + ' | EXA: '+(ex.count||0)+'/'+ed+' today · '+(ex.month_count||0)+'/'+em+' mo ('+(em?Math.round(100*(ex.month_count||0)/em):0)+'% used)'
     + ' | DeepSeek: '+(ds.count||0)+'/'+dd+' today · '+(ds.month_count||0)+'/'+dm+' mo ('+(dm?Math.round(100*(ds.month_count||0)/dm):0)+'% used)';
@@ -1216,7 +1311,9 @@ async function loadUsage(){
 
 async function loadNews(){
   $('newsStatus').textContent = 'Fetching stored news from the server...';
-  const d = await api('/api/news');
+  let d;
+  try { d = await api('/api/news'); }
+  catch(e){ $('newsStatus').textContent = '❌ '+errText(e, 'could not fetch news'); throw e; }
   if(!d.ok){ $('newsStatus').textContent = '❌ '+(d.error||'could not fetch news'); return; }
   news = d.news || [];
   $('newsStatus').textContent = news.length + ' stored item(s) (last ~3 weeks).';
@@ -1224,34 +1321,33 @@ async function loadNews(){
 }
 
 async function purgeJunk(){
-  // NOTE: this function deliberately contains NO newline escape sequences.
-  // The panel HTML is a Python triple-quoted string, so a backslash-n written
-  // here would become a REAL newline inside the JS string literal and break the
-  // entire script - and even writing that escape inside a comment breaks it,
-  // which is exactly what happened on the first attempt. Messages are joined
-  // with " | " and the regex uses [0-9] instead of the digit class.
-  //
   // Step 1: low-quality stored items (never-pushed, scored <= 2). Safe.
   if(!confirm('Step 1 of 2 - delete STORED (never-pushed) items scored <= 2? This cleans out old filter-gap junk (Heineken for LX, etc.). Pushed items and higher-scored stored items are kept.')) return;
   $('newsStatus').textContent = '🧹 Purging low-quality items...';
-  const a = await api('/api/purge_junk', {});
+  let a;
+  try { a = await api('/api/purge_junk', {}); }
+  catch(e){ $('newsStatus').textContent = '❌ '+errText(e, 'junk purge failed'); return; }
   if(!a.ok){ $('newsStatus').textContent = '❌ '+(a.error||'junk purge failed'); return; }
 
   // Step 2: duplicate stories. Sized with a DRY RUN first - a purge can remove
   // a large share of the archive, so it must never run unseen.
   $('newsStatus').textContent = '🔍 Checking for duplicate stories...';
-  const b = await api('/api/purge_duplicates', {dry:true});
-  if(!b.ok){ $('newsStatus').textContent = '✅ '+a.output+' | ❌ '+(b.error||'duplicate check failed'); loadNews(); return; }
+  let b;
+  try { b = await api('/api/purge_duplicates', {dry:true}); }
+  catch(e){ $('newsStatus').textContent = '✅ '+a.output+' | ❌ '+errText(e, 'duplicate check failed'); loadNews().catch(()=>{}); return; }
+  if(!b.ok){ $('newsStatus').textContent = '✅ '+a.output+' | ❌ '+(b.error||'duplicate check failed'); loadNews().catch(()=>{}); return; }
   const m = /ROWS=([0-9]+)/.exec(b.output||'');
   const n = m ? parseInt(m[1],10) : 0;
-  if(!n){ $('newsStatus').textContent = '✅ '+a.output+' | ✅ No duplicate stories found.'; loadNews(); return; }
+  if(!n){ $('newsStatus').textContent = '✅ '+a.output+' | ✅ No duplicate stories found.'; loadNews().catch(()=>{}); return; }
   const preview = (b.output||'').slice(0, 1200);
   if(!confirm('Step 2 of 2 - found '+n+' row(s) that are the SAME story stored more than once. Keep the best copy of each and delete the rest? Rows that were pushed to Telegram are never deleted. Preview: '+preview)) return;
 
   $('newsStatus').textContent = '🧹 Removing duplicates...';
-  const c = await api('/api/purge_duplicates', {dry:false});
+  let c;
+  try { c = await api('/api/purge_duplicates', {dry:false}); }
+  catch(e){ $('newsStatus').textContent = '❌ '+errText(e, 'duplicate purge failed'); return; }
   $('newsStatus').textContent = c.ok ? ('✅ '+a.output+' | '+c.output) : '❌ '+(c.error||'duplicate purge failed');
-  loadNews();
+  loadNews().catch(()=>{});
 }
 
 // One-off archive tidy for the rows written BEFORE one-row-per-event existed:
@@ -1259,7 +1355,9 @@ async function purgeJunk(){
 // mechanical rule (they are worded too differently), so the AI groups them.
 async function regroupEvents(){
   $('newsStatus').textContent = '🔍 Asking the AI which stored rows are the same event...';
-  const b = await api('/api/regroup_events', {dry:true});
+  let b;
+  try { b = await api('/api/regroup_events', {dry:true}); }
+  catch(e){ $('newsStatus').textContent = '❌ '+errText(e, 'regroup failed'); return; }
   if(!b.ok){ $('newsStatus').textContent = '❌ '+(b.error||'regroup failed'); return; }
   const m = /ROWS=([0-9]+)/.exec(b.output||'');
   const n = m ? parseInt(m[1],10) : 0;
@@ -1268,13 +1366,15 @@ async function regroupEvents(){
     return;
   }
   const preview = (b.output||'').slice(0, 1200);
-  const pushed = /\\[P\\]/.test(b.output||'');
+  const pushed = (b.output||'').indexOf('[P]') !== -1;
   if(!confirm('The AI found '+n+' row(s) that are the SAME event as another stored row'
-      +(pushed?' (including some that were pushed)':'')+'.\\n\\nKeep one row per event and delete the rest?\\n\\n'+preview)) return;
+      +(pushed?' (including some that were pushed)':'')+'.'+NL+NL+'Keep one row per event and delete the rest?'+NL+NL+preview)) return;
   $('newsStatus').textContent = '🧠 Merging same-event rows...';
-  const c = await api('/api/regroup_events', {dry:false});
-  $('newsStatus').textContent = c.ok ? ('✅ '+(c.output||'').split('\\n').pop()) : '❌ '+(c.error||'regroup failed');
-  loadNews();
+  let c;
+  try { c = await api('/api/regroup_events', {dry:false}); }
+  catch(e){ $('newsStatus').textContent = '❌ '+errText(e, 'regroup failed'); return; }
+  $('newsStatus').textContent = c.ok ? ('✅ '+(c.output||'').split(NL).pop()) : '❌ '+(c.error||'regroup failed');
+  loadNews().catch(()=>{});
 }
 
 function renderNews(){
@@ -1290,28 +1390,29 @@ function renderNews(){
     // underneath - the translation is a convenience, not a replacement.
     const title = en || raw;
     const untranslated = !en || en === raw;
-    const imp = n.importance!=null ? '⭐'+n.importance : '—';
+    const imp = n.importance!=null ? '⭐'+escapeHtml(n.importance) : '—';
     const pushed = n.pushed ? '<span class="badge ok">pushed</span>' : '<span class="badge gray">stored</span>';
     const src = (n.source||'') + (n.lang==='zh' ? ' 🇨🇳' : '');
     // On-demand English for one row (no DB write).
     const enBtn = (n.lang==='zh' && untranslated && raw)
       ? ' <button class="btn-x" title="Translate this headline to English" onclick="translateRow('+idx+')">EN</button>' : '';
     // Google Translate proxy for the ARTICLE (works on any site, no API key).
-    const gt = (n.url && n.lang==='zh')
+    const safeUrl = safeHref(n.url);
+    const gt = (safeUrl && n.lang==='zh')
       ? ' <a class="btn-x" style="text-decoration:none" target="_blank" rel="noopener" title="Open this article through Google Translate" '+
-        'href="https://translate.google.com/translate?sl=auto&tl=en&u='+encodeURIComponent(n.url)+'">译</a>' : '';
+        'href="https://translate.google.com/translate?sl=auto&tl=en&u='+encodeURIComponent(safeUrl)+'">译</a>' : '';
     const zhSub = (raw && en && en !== raw)
       ? '<div style="color:var(--muted);font-size:11px">'+escapeHtml(raw.slice(0,110))+'</div>' : '';
     // One row per EVENT now: show how many outlets carried it, and the other
     // outlets' headlines on hover, so a merged story still looks well-sourced.
-    const outlets = n.sources_count || 1;
+    const outlets = parseInt(n.sources_count, 10) || 1;
     const outletBadge = outlets > 1
-      ? ' <span class="badge" title="'+escapeHtml(n.also_seen||'')+'">'+outlets+' outlets</span>' : '';
+      ? ' <span class="badge" title="'+escapeHtml(n.also_seen||'')+'">'+escapeHtml(outlets)+' outlets</span>' : '';
     html += '<tr><td><button class="btn-x" title="Delete this item from the stored news" '+
       'onclick="deleteNews('+idx+')">✕</button></td>'+
       '<td>'+escapeHtml(n.first_seen||'')+'</td><td>'+escapeHtml(n.ticker||'')+'</td>'+
       '<td>'+escapeHtml(src)+'</td><td>'+escapeHtml(n.category||'')+'</td><td>'+imp+'</td>'+
-      '<td>'+pushed+'</td><td>'+(safeHref(n.url)?'<a href="'+escapeHtml(safeHref(n.url))+'" target="_blank" rel="noopener">'+escapeHtml(title)+'</a>':escapeHtml(title))+
+      '<td>'+pushed+'</td><td>'+(safeUrl?'<a href="'+escapeHtml(safeUrl)+'" target="_blank" rel="noopener">'+escapeHtml(title)+'</a>':escapeHtml(title))+
       enBtn+gt+outletBadge+zhSub+'</td></tr>';
   }
   $('newsTableWrap').innerHTML = '<div class="tablewrap"><table><thead><tr><th></th><th>Seen (ET)</th><th>Ticker</th><th>Source</th><th>Cat</th><th>Imp</th><th>Status</th><th>Title</th></tr></thead><tbody>'+html+'</tbody></table></div>';
@@ -1324,7 +1425,9 @@ async function translateRow(idx){
   const text = n.title_en && n.title_en !== n.title_raw ? n.title_en : (n.title_raw || '');
   if(!text) return;
   $('newsStatus').textContent = 'Translating...';
-  const d = await api('/api/translate', {texts:[text]});
+  let d;
+  try { d = await api('/api/translate', {texts:[text]}); }
+  catch(e){ $('newsStatus').textContent = '❌ '+errText(e, 'translation failed'); return; }
   if(d.ok && d.translations && d.translations[0]){
     n.title_en = d.translations[0];
     $('newsStatus').textContent = '✅ Translated.';
@@ -1337,32 +1440,39 @@ async function translateRow(idx){
 // Bulk: fill in English titles for stored items that have none (server-side).
 async function translateAll(){
   $('newsStatus').textContent = 'Translating stored headlines (one AI call per ~25 items)...';
-  const d = await api('/api/translate_stored', {limit:150});
+  let d;
+  try { d = await api('/api/translate_stored', {limit:150}); }
+  catch(e){ $('newsStatus').textContent = '❌ '+errText(e, 'translation failed'); return; }
   $('newsStatus').textContent = d.ok
     ? '✅ Translated '+d.translated+' of '+d.considered+' item(s).'
     : '❌ '+(d.error||'translation failed');
-  if(d.ok) loadNews();
+  if(d.ok) loadNews().catch(()=>{});
 }
 
 async function deleteNews(idx){
   const n = news[idx];
   if(!n) return;
   const title = (n.title_en || n.title_raw || '').slice(0, 90);
-  // NOTE: this panel is a Python triple-quoted string, so newline ESCAPES in
-  // it become real newlines in the served JavaScript and break the script.
-  // Use <br> instead - Chrome renders it as a line break in confirm dialogs.
-  let msg = 'Delete this stored item?<br><br>'+title+'<br><br>'+
+  let msg = 'Delete this stored item?'+NL+NL+title+NL+NL+
             (n.ticker||'')+' - '+(n.source||'')+' - '+(n.first_seen||'');
-  if(n.pushed) msg += '<br><br>It was already PUSHED to Telegram. This also clears the '+
+  if(n.pushed) msg += NL+NL+'It was already PUSHED to Telegram. This also clears the '+
                       'dedup memory for it, so the same story can reach you again '+
                       'if it is re-reported.';
-  else msg += '<br><br>It was never pushed, so this only removes it from the browser view.';
+  else msg += NL+NL+'It was never pushed, so this only removes it from the browser view.';
   if(!confirm(msg)) return;
   $('newsStatus').textContent = 'Deleting item on the server...';
-  const d = await api('/api/delete_news', {ticker:n.ticker, source:n.source,
-                                           item_hash:n.item_hash, pushed: n.pushed?1:0});
+  let d;
+  try {
+    d = await api('/api/delete_news', {ticker:n.ticker, source:n.source,
+                                       item_hash:n.item_hash, pushed: n.pushed?1:0});
+  } catch(e) {
+    $('newsStatus').textContent = '❌ '+errText(e, 'delete failed');
+    return;
+  }
   if(d.ok){
-    news.splice(idx, 1);          // keep the local copy in sync
+    // Re-resolve by object reference so concurrent deletions never splice the wrong row.
+    const curIdx = news.indexOf(n);
+    if(curIdx >= 0) news.splice(curIdx, 1);
     $('newsStatus').textContent = '✅ Deleted. '+news.length+' stored item(s) left.';
     renderNews();
   } else {
@@ -1371,18 +1481,14 @@ async function deleteNews(idx){
 }
 
 async function loadEffectiveMeta(){
-  const d = await api('/api/effective_meta');
+  let d;
+  try { d = await api('/api/effective_meta'); }
+  catch(e){ throw e; }
   if(!d.ok || !d.meta){ return; }
   window._effective = d.meta;
   const t = $('metaTicker').value.trim().toUpperCase();
   if(t && d.meta[t]) fillMetaEditor(t);
 }
-
-// Newline as a character code, NOT an escape sequence. This panel is a Python
-// triple-quoted string, so a backslash-n written here is turned into a REAL
-// newline before the browser sees it, which breaks the JavaScript. Using a char
-// code is immune to that (it has bitten twice now).
-const NL = String.fromCharCode(10);
 
 // Show what the app REALLY searches for a ticker: the user's config merged
 // with everything auto-discovery found. Previously the box showed only the
@@ -1405,7 +1511,7 @@ function fillMetaEditor(ticker){
   ].join(NL);
   const zh = (m.search_terms_zh || []).join(' / ');
   $('metaEditStatus').innerHTML =
-    '<b>Actually searching '+ticker+' with:</b> '+escapeHtml(zh)+
+    '<b>Actually searching '+escapeHtml(ticker)+' with:</b> '+escapeHtml(zh)+
     (m.search_terms_en && m.search_terms_en.length ? '<br>EN: '+escapeHtml(m.search_terms_en.join(' / ')) : '')+
     '<br><span style="color:var(--muted)">Applying this box makes it AUTHORITATIVE for '+escapeHtml(ticker)+
     ': delete a name and it is removed from the search (an empty line clears that list).</span>';
@@ -1418,8 +1524,14 @@ function applyMetaEdit(){
   const lines = {};
   for(const line of $('metaEdit').value.split(NL)){
     const i = line.indexOf(':');
-    if(i > 0){ lines[line.slice(0,i).trim().toLowerCase()] = line.slice(i+1).trim(); }
-  }  let meta = {};
+    if(i > 0){
+      const rawKey = line.slice(0,i).trim().toLowerCase();
+      const paren = rawKey.indexOf('(');
+      const key = (paren > 0 ? rawKey.slice(0, paren) : rawKey).trim();
+      lines[key] = line.slice(i+1).trim();
+    }
+  }
+  let meta = {};
   try { meta = JSON.parse($('tickerMeta').value || '{}'); } catch(e){ meta = {}; }
   const split = (s) => String(s||'').split(',').map(x=>x.trim()).filter(Boolean);
   const subs = split(lines['subsidiaries']);
@@ -1452,7 +1564,9 @@ async function adhocScan(){
   const days = $('adhocDays').value || 75;
   $('adhocStatus').textContent = 'Scanning '+t+' (discovery + deep search + AI). This takes 1-3 minutes...';
   $('adhocResult').innerHTML = '';
-  const d = await api('/api/adhoc_scan', {ticker:t, days:days});
+  let d;
+  try { d = await api('/api/adhoc_scan', {ticker:t, days:days}); }
+  catch(e){ $('adhocStatus').textContent = '❌ '+errText(e, 'scan failed'); return; }
   if(!d.ok){
     $('adhocStatus').textContent = '❌ '+(d.error||'scan failed');
     if(d.log && d.log.length){ $('adhocResult').innerHTML = '<div class="log">'+escapeHtml(d.log.join(NL))+'</div>'; }
@@ -1501,20 +1615,21 @@ function renderAdhoc(d){
   if(rows.length){
     let body = '';
     for(const a of rows){
-      const imp = a.importance!=null ? '⭐'+a.importance : '—';
-      const outlets = a.sources_count||1;
+      const imp = a.importance!=null ? '⭐'+escapeHtml(a.importance) : '—';
+      const outlets = parseInt(a.sources_count, 10) || 1;
       const outletBadge = outlets>1
-        ? ' <span class="badge" title="'+escapeHtml((a.also_seen||[]).join(' | '))+'">'+outlets+' outlets</span>' : '';
+        ? ' <span class="badge" title="'+escapeHtml((a.also_seen||[]).join(' | '))+'">'+escapeHtml(outlets)+' outlets</span>' : '';
       const recycledBadge = a.recycled
         ? ' <span class="badge gray" title="The model flagged this as a recycled/older story already covered">recycled</span>' : '';
+      const safeUrl = safeHref(a.url);
       body += '<tr'+(a.recycled?' style="opacity:.6"':'')+'><td>'+escapeHtml(a.date||'')+'</td>'+
         '<td>'+escapeHtml(a.source||'')+'</td>'+
         '<td>'+imp+'</td>'+
         '<td>'+sentiBadge(a.sentiment)+'</td>'+
         '<td>'+escapeHtml(a.category||'')+'</td>'+
-        '<td>'+(safeHref(a.url)?'<a href="'+escapeHtml(safeHref(a.url))+'" target="_blank" rel="noopener">'+escapeHtml(a.title_en||a.title)+'</a>':escapeHtml(a.title_en||a.title))+
+        '<td>'+(safeUrl?'<a href="'+escapeHtml(safeUrl)+'" target="_blank" rel="noopener">'+escapeHtml(a.title_en||a.title)+'</a>':escapeHtml(a.title_en||a.title))+
         recycledBadge+outletBadge+
-        (a.lang==='zh' && a.url ? ' <a class="btn-x" style="text-decoration:none" target="_blank" rel="noopener" title="Open through Google Translate" href="https://translate.google.com/translate?sl=auto&tl=en&u='+encodeURIComponent(a.url)+'">译</a>' : '')+
+        (a.lang==='zh' && safeUrl ? ' <a class="btn-x" style="text-decoration:none" target="_blank" rel="noopener" title="Open through Google Translate" href="https://translate.google.com/translate?sl=auto&tl=en&u='+encodeURIComponent(safeUrl)+'">译</a>' : '')+
         (a.reason?'<div style="color:var(--muted);font-size:11px">'+escapeHtml(a.reason)+'</div>':'')+
         (a.impact?'<div style="color:var(--muted);font-size:11px">→ '+escapeHtml(a.impact)+'</div>':'')+
         '</td></tr>';
@@ -1527,7 +1642,9 @@ function renderAdhoc(d){
 
 async function loadLookup(){
   $('lookupStatus').textContent = 'Fetching company lookup from the server...';
-  const d = await api('/api/lookup');
+  let d;
+  try { d = await api('/api/lookup'); }
+  catch(e){ $('lookupStatus').textContent = '❌ '+errText(e, 'could not fetch lookup'); throw e; }
   if(!d.ok){ $('lookupStatus').textContent = '❌ '+(d.error||'could not fetch lookup'); return; }
   $('lookupView').value = JSON.stringify(d.lookup || {}, null, 2);
   const n = Object.keys(d.lookup || {}).length;
@@ -1537,14 +1654,18 @@ async function loadLookup(){
 async function rediscover(){
   if(!confirm('Force a re-discovery of all tickers now? (~1-2 Tavily searches + 1 AI call per ticker; new subsidiaries will be alerted on Telegram)')) return;
   $('lookupStatus').textContent = '🔍 Re-discovering subsidiaries on the server...';
-  const d = await api('/api/rediscover', {});
+  let d;
+  try { d = await api('/api/rediscover', {}); }
+  catch(e){ $('lookupStatus').textContent = '❌ '+errText(e, 'failed'); return; }
   $('lookupStatus').textContent = d.ok ? '✅ Discovery done: '+d.output : '❌ '+(d.error||'failed');
-  loadLookup();
+  loadLookup().catch(()=>{});
 }
 
 async function loadCron(){
   $('cronStatus').textContent = 'Checking schedule...';
-  const d = await api('/api/cron');
+  let d;
+  try { d = await api('/api/cron'); }
+  catch(e){ $('cronStatus').innerHTML='<span class="dot red"></span><b>Schedule check failed:</b> '+escapeHtml(errText(e)); throw e; }
   const c = d.cron; const el = $('cronStatus');
   if(!c){ el.innerHTML='<span class="dot gray"></span><b>Could not reach server.</b>'; return; }
   const daemon = String(c.cron_daemon_active||'').trim();
@@ -1572,7 +1693,7 @@ async function runNow(withSnapshot){
   try {
     d = await api('/api/run_now' + (withSnapshot ? '?snapshot=1' : ''), {snapshot: withSnapshot?1:0});
   } catch(e) {
-    d = { ok:false, error:String(e && e.message ? e.message : e) };
+    d = { ok:false, error:errText(e) };
   } finally {
     if(tick) clearInterval(tick);
   }
@@ -1586,7 +1707,7 @@ async function runNow(withSnapshot){
   else msg = d.ok ? '✅ Real run completed (see log).' : '❌ '+(d.error||'run failed');
   if(cfgBtn) cfgBtn.textContent = '▶ Run finished in ' + secs + 's — ' + msg.replace(/^[^0-9A-Za-z]*/, '');
   showMsg(msg, d.ok?'ok':'err');
-  loadLogs(); }
+  loadLogs().catch(()=>{}); }
 
 // Status badge for a run-history row. Only a genuine failure is red:
 //   ran         - completed
@@ -1604,7 +1725,14 @@ function runBadge(status){
 
 async function loadLogs(){
   $('logStatus').textContent = 'Fetching run history...';
-  const d = await api('/api/logs');
+  let d;
+  try { d = await api('/api/logs'); }
+  catch(e){
+    const msg = errText(e, 'could not fetch run history');
+    $('logStatus').textContent = '❌ '+msg;
+    $('logTableWrap').innerHTML = '<div class="empty">'+escapeHtml(msg)+'</div>';
+    throw e;
+  }
   const logs = d.logs || [];
   const wrap = $('logTableWrap');
   // "No runs yet" and "cannot reach the server" used to look identical.
@@ -1615,7 +1743,7 @@ async function loadLogs(){
   for(const r of logs.slice(0,10)){
     rows += '<tr><td>'+escapeHtml(r.timestamp||'—')+'</td><td>'+runBadge(r.status)+'</td>'+
       '<td>'+escapeHtml(r.tickers_checked||0)+'</td><td>'+escapeHtml(r.new_items||0)+'</td>'+
-      '<td>'+escapeHtml(r.sent_items||0)+'</td><td>'+(r.duration_sec!=null?r.duration_sec+'s':'—')+'</td></tr>';
+      '<td>'+escapeHtml(r.sent_items||0)+'</td><td>'+(r.duration_sec!=null?escapeHtml(r.duration_sec)+'s':'—')+'</td></tr>';
     // The reason, on its own line, for anything that did not simply "run".
     if(r.error){
       rows += '<tr class="detail"><td colspan="6">'+escapeHtml(r.error)+'</td></tr>';
@@ -1717,12 +1845,18 @@ class Handler(BaseHTTPRequestHandler):
         sandboxed iframe or a file:// page sends - passed, as did any other
         page on a loopback port. Both are refused now.
         """
-        allowed_hosts = ("127.0.0.1", "localhost", "::1", "[::1]")
+        allowed_hosts = ("127.0.0.1", "localhost", "::1")
         our_port = int(getattr(self.server, "server_port", PORT) or PORT)
 
-        host = str(self.headers.get("Host") or "")
-        host = host.split(":")[0].strip().lower()
-        if host not in allowed_hosts:
+        raw_host = str(self.headers.get("Host") or "").strip()
+        try:
+            parsed_host = urlparse("http://" + raw_host)
+            host = (parsed_host.hostname or "").lower()
+            host_port = parsed_host.port
+        except ValueError:
+            host = ""
+            host_port = None
+        if host not in allowed_hosts or (host_port is not None and host_port != our_port):
             self._send_json({"ok": False, "error":
                              "Refused: this endpoint only answers requests addressed "
                              "to localhost."}, 403)
@@ -1759,7 +1893,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _read_json_body(self):
-        """Read+parse a JSON body, returning (data, error_message)."""
+        """Read+parse a JSON object body, returning (dict, error_message)."""
         try:
             length = int(self.headers.get("Content-Length", 0) or 0)
         except (TypeError, ValueError):
@@ -1768,9 +1902,12 @@ class Handler(BaseHTTPRequestHandler):
             return None, "Request body missing or too large."
         try:
             raw = self.rfile.read(length).decode("utf-8") if length else ""
-            return (json.loads(raw) if raw.strip() else {}), None
+            parsed = json.loads(raw) if raw.strip() else {}
         except Exception as exc:
             return None, "Could not parse the request body as JSON (%s)." % exc
+        if not isinstance(parsed, dict):
+            return None, "Request body must be a JSON object."
+        return parsed, None
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1780,11 +1917,6 @@ class Handler(BaseHTTPRequestHandler):
             # Mutating endpoints must not be reachable by a plain GET/<img>.
             self._send_json({"ok": False, "error":
                              "This endpoint requires POST."}, 405)
-            return
-        if parsed.path in MUTATING_API and self.headers.get("Origin"):
-            # Keep old panel builds working, but never from a foreign origin.
-            self._send_json({"ok": False, "error":
-                             "Cross-origin request blocked. Reload the panel."}, 403)
             return
         if parsed.path in ("/", "/index.html"):
             self._send_html(HTML)
@@ -1806,9 +1938,7 @@ class Handler(BaseHTTPRequestHandler):
             # case: the panel would show every field blank and an Upload would
             # then write that emptiness back. Report it so the UI can refuse.
             cfg_now = load_config()
-            read_errors = {os.path.basename(p): msg
-                           for p, msg in _READ_ERRORS.items()
-                           if p in (CONFIG_FILE, SECRETS_FILE)}
+            read_errors = _current_read_errors()
             self._send_json({"config": cfg_now, "secrets": masked,
                              "secrets_masked": True,
                              "read_errors": read_errors,
@@ -1839,37 +1969,76 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_auth(self):
         """
-        Start `gcloud auth login` and return the URL to the PANEL.
+        Start `gcloud auth login --no-launch-browser` and return the OAuth URL.
 
-        The old flow used `--no-launch-browser --brief` and captured the URL
-        into a pipe while rendering only ok/error, so the URL was never shown:
-        clicking Authenticate opened nothing, printed nothing, and blocked until
-        the 300s timeout with no way forward.
-
-        Now the URL comes back to the browser (and we try to open it too), and
-        the panel posts the verification code to /api/auth_code, which is what
-        actually completes the login. gcloud is expected to block waiting for
-        stdin, so `run_gcloud` returns the output it printed before timing out.
+        Modern gcloud uses OAuth 2.0 PKCE with a per-process code_verifier held
+        in memory and reads the verification code from stdin of THAT SAME
+        process. Killing the process after capturing the URL destroys the PKCE
+        session, so we keep the child alive in _AUTH_SESSION until
+        /api/auth_code writes the code to its stdin (or a new login replaces it).
         """
-        url = None
-        ok, out, err = run_gcloud(
-            ["auth", "login", "--no-launch-browser", "--brief"], timeout=25)
-        text = ((out or "") + "\n" + (err or "")).strip()
-        for line in text.splitlines():
-            line = line.strip()
-            if line.startswith("https://"):
-                url = line
-                break
-        if url:
+        global _AUTH_SESSION
+        gcloud = _find_gcloud()
+        if not gcloud:
+            self._send_json({"ok": False, "url": None, "authed": False,
+                             "account": None,
+                             "output": "gcloud not found. Install the Google Cloud CLI."})
+            return
+        with _AUTH_LOCK:
+            old = _AUTH_SESSION
+            _AUTH_SESSION = None
+        if old and old.get("proc") is not None:
+            _kill_process_tree(old["proc"])
+        try:
+            proc = subprocess.Popen(
+                [gcloud, "auth", "login", "--no-launch-browser", "--brief"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                errors="replace", bufsize=1,
+                start_new_session=(os.name != "nt"),
+            )
+        except OSError as exc:
+            self._send_json({"ok": False, "url": None, "authed": False,
+                             "account": None, "output": f"Could not run gcloud: {exc}"})
+            return
+
+        ready = threading.Event()
+        session = {"proc": proc, "lines": [], "url": None, "thread": None}
+
+        def _reader():
             try:
-                if os.name == "nt":
-                    os.startfile(url)                       # noqa: S606
-                else:
-                    subprocess.Popen(["xdg-open", url],
-                                     stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+                for raw in proc.stdout:
+                    line = raw.rstrip("\r\n")
+                    session["lines"].append(line)
+                    s = line.strip()
+                    if (session["url"] is None and s.startswith("https://")
+                            and ("accounts.google.com" in s or "oauth" in s.lower())):
+                        session["url"] = s
+                        ready.set()
+            except Exception:
+                pass
+            finally:
+                ready.set()
+
+        t = threading.Thread(target=_reader, daemon=True)
+        session["thread"] = t
+        t.start()
+        ready.wait(timeout=25)
+
+        url = session["url"]
+        text = "\n".join(session["lines"]).strip()
+        if url and proc.poll() is None:
+            with _AUTH_LOCK:
+                _AUTH_SESSION = session
+            try:
+                webbrowser.open(url)
             except Exception:
                 pass   # the URL is shown in the panel either way
+        elif proc.poll() is None:
+            # No OAuth URL after 25s -> abort the hung child so it does not leak.
+            _kill_process_tree(proc)
+            t.join(timeout=3)
+            text = "\n".join(session["lines"]).strip()
         auto = auth_status()
         self._send_json({"ok": True, "url": url,
                          "authed": bool(auto.get("authed")),
@@ -1877,7 +2046,8 @@ class Handler(BaseHTTPRequestHandler):
                          "output": text[-800:]})
 
     def _handle_auth_code(self):
-        """Finish `gcloud auth login` with the code the browser displayed."""
+        """Finish `gcloud auth login` by feeding the code to the live PKCE process."""
+        global _AUTH_SESSION
         data, error = self._read_json_body()
         if error:
             self._send_json({"ok": False, "error": error}, 400)
@@ -1886,20 +2056,42 @@ class Handler(BaseHTTPRequestHandler):
         if not code:
             self._send_json({"ok": False, "error": "No verification code given."}, 400)
             return
-        # A code is a short opaque token. Validate it here because it becomes a
-        # process argument (never passed through a shell).
         if not re.fullmatch(r"[A-Za-z0-9_/+\-=]{4,256}", code):
             self._send_json({"ok": False, "error":
                              "That does not look like a verification code."}, 400)
             return
-        ok, out, err = run_gcloud(
-            ["auth", "login", "--no-launch-browser", "--brief", code],
-            timeout=120, stdin_devnull=True)
+        with _AUTH_LOCK:
+            session = _AUTH_SESSION
+            _AUTH_SESSION = None
+        proc = session.get("proc") if session else None
+        if proc is None or proc.poll() is not None:
+            self._send_json({"ok": False, "error":
+                             "Login session expired or not started - click Authenticate "
+                             "to Google again."}, 400)
+            return
+        ok = False
+        err_msg = ""
+        try:
+            proc.stdin.write(code + "\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            rc = proc.wait(timeout=60)
+            ok = (rc == 0)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            err_msg = "Timed out waiting for gcloud to verify the code."
+        except Exception as exc:
+            _kill_process_tree(proc)
+            err_msg = f"Could not send code to gcloud: {exc}"
+        if session.get("thread"):
+            session["thread"].join(timeout=5)
+        output = "\n".join(session.get("lines") or []).strip()
         status = auth_status()
-        self._send_json({"ok": bool(ok and status.get("authed")),
+        authed = bool(ok and status.get("authed"))
+        self._send_json({"ok": authed,
                          "account": status.get("account"),
-                         "error": "" if ok else ((err or out).strip()[-400:]),
-                         "output": ((out or "") + (err or "")).strip()[-400:]})
+                         "error": "" if authed else (err_msg or output[-400:] or "Login failed."),
+                         "output": output[-400:]})
 
     def _handle_create_vm(self):
         project = get_project()
@@ -1927,7 +2119,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "error": (err or "") if not ok else "",
                              "output": (f"VM already exists (status: {existing}).\n" + out + err)})
             return
-        ok, out, err = False, api_note, ""
+        ok, out, err = False, "", ""
         created_zone = None
         for zone in VM_ZONES:
             ok, out, err = run_gcloud([
@@ -1941,12 +2133,22 @@ class Handler(BaseHTTPRequestHandler):
                 break
             if "ZONE_RESOURCE_POOL_EXHAUSTED" not in err and "resource_availability" not in err:
                 break
+        if api_note:
+            out = api_note + out
         if ok:
             ok2, out2, err2 = self._deploy_to_vm(project)
             ok = ok2; out += out2; err += err2
             if created_zone:
                 out = f"(created in zone {created_zone})\n" + out
-        self._send_json({"ok": ok, "error": err or ("" if ok else out), "output": out + err})
+        self._send_json({"ok": ok, "error": ("" if ok else (err or out).strip()[-500:]),
+                         "output": out + err})
+
+    @staticmethod
+    def _ssh_err(ok, out, err):
+        if ok:
+            return ""
+        combined = (err or "").strip() or (out or "").strip()
+        return combined[-500:] if combined else "Remote command failed."
 
     def _deploy_to_vm(self, project):
         zone = find_vm_zone()
@@ -1956,6 +2158,8 @@ class Handler(BaseHTTPRequestHandler):
         if not running:
             return False, "", why
         home = get_vm_home(zone)
+        if not home:
+            return False, "", "Could not determine the server's home directory over SSH (is the VM still booting?)."
         out, err = "", ""
         files = ["news_updater.py", "news_web.py", "requirements.txt", "setup_cloud.sh",
                  "config_local.json", "secrets_local.json"]
@@ -1975,7 +2179,8 @@ class Handler(BaseHTTPRequestHandler):
         # so the retry then failed on a dpkg lock that looked unrelated.
         ok, o, e = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", "cd ~ && bash setup_cloud.sh", "--quiet"], timeout=900)
+            "--command", "cd ~ && chmod 600 secrets_local.json 2>/dev/null || true; bash setup_cloud.sh",
+            "--quiet"], timeout=900)
         out += o; err += e
         return ok, out, err
 
@@ -1988,16 +2193,15 @@ class Handler(BaseHTTPRequestHandler):
         if not running:
             self._send_json({"ok": False, "error": why})
             return
-        home = get_vm_home(zone)
         extra = " --snapshot" if snapshot else ""
         # A real run takes ~5-15 minutes on an e2-micro (the run history shows
         # up to ~18 min on busy days), so allow a generous margin instead of the
         # old 600s, which could cut a run off mid-flight.
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py --force{extra} 2>&1",
+            "--command", f"cd ~ && python3 news_updater.py --force{extra} 2>&1",
             "--quiet"], timeout=1800)
-        self._send_json({"ok": ok, "error": (err or "") if not ok else "", "output": out + err})
+        self._send_json({"ok": ok, "error": self._ssh_err(ok, out, err), "output": out + err})
 
     def _handle_effective_meta(self):
         """
@@ -2013,11 +2217,10 @@ class Handler(BaseHTTPRequestHandler):
         if not zone:
             self._send_json({"ok": False, "error": "VM not found. Create the server first."})
             return
-        home = get_vm_home(zone)
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py --dump-effective-meta "
-                         f"2>/dev/null || echo '{{}}'",
+            "--command", "cd ~ && python3 news_updater.py --dump-effective-meta "
+                         "2>/dev/null || echo '{}'",
             # Read-only on the VM now (no discovery, no credits), so this is
             # fast; the old 90 s limit used to cut off a discovery run that kept
             # spending remotely after the panel gave up.
@@ -2038,10 +2241,9 @@ class Handler(BaseHTTPRequestHandler):
         if not zone:
             self._send_json({"ok": False, "error": "VM not found. Create the server first."})
             return
-        home = get_vm_home(zone)
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py --dump-news 2>/dev/null",
+            "--command", "cd ~ && python3 news_updater.py --dump-news 2>/dev/null",
             "--quiet"], timeout=90)
         if not ok:
             self._send_json({"ok": False, "error": (err or "SSH failed").strip()[:400]})
@@ -2058,10 +2260,9 @@ class Handler(BaseHTTPRequestHandler):
         if not zone:
             self._send_json({"ok": False, "error": "VM not found. Create the server first."})
             return
-        home = get_vm_home(zone)
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py --dump-lookup 2>/dev/null || echo '{{}}'",
+            "--command", "cd ~ && python3 news_updater.py --dump-lookup 2>/dev/null || echo '{}'",
             "--quiet"], timeout=90)
         if not ok:
             self._send_json({"ok": False, "error": (err or "SSH failed").strip()[:400]})
@@ -2078,10 +2279,9 @@ class Handler(BaseHTTPRequestHandler):
         if not zone:
             self._send_json({"ok": False, "error": "VM not found. Create the server first."})
             return
-        home = get_vm_home(zone)
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py --dump-usage 2>/dev/null || echo '{{}}'",
+            "--command", "cd ~ && python3 news_updater.py --dump-usage 2>/dev/null || echo '{}'",
             "--quiet"], timeout=60)
         if not ok:
             self._send_json({"ok": False, "error": (err or "SSH failed").strip()[:400]})
@@ -2104,14 +2304,13 @@ class Handler(BaseHTTPRequestHandler):
         if not zone:
             self._send_json({"ok": False, "error": "VM not found. Create the server first."})
             return
-        home = get_vm_home(zone)
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py --rediscover 2>&1",
+            "--command", "cd ~ && python3 news_updater.py --rediscover 2>&1",
             "--quiet"], timeout=600)
         tail = (out + err).strip().splitlines()
         tail = tail[-15:] if len(tail) > 15 else tail
-        self._send_json({"ok": ok, "error": (err or "") if not ok else "",
+        self._send_json({"ok": ok, "error": self._ssh_err(ok, out, err),
                          "output": "\n".join(tail)})
 
     def _handle_purge_junk(self):
@@ -2120,14 +2319,13 @@ class Handler(BaseHTTPRequestHandler):
         if not zone:
             self._send_json({"ok": False, "error": "VM not found. Create the server first."})
             return
-        home = get_vm_home(zone)
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py --purge-junk 2>&1",
+            "--command", "cd ~ && python3 news_updater.py --purge-junk 2>&1",
             "--quiet"], timeout=120)
         tail = (out + err).strip().splitlines()
         tail = tail[-10:] if len(tail) > 10 else tail
-        self._send_json({"ok": ok, "error": (err or "") if not ok else "",
+        self._send_json({"ok": ok, "error": self._ssh_err(ok, out, err),
                          "output": "\n".join(tail)})
 
     def _handle_purge_duplicates(self):
@@ -2147,14 +2345,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         dry = bool((data or {}).get("dry"))
         flag = ("--dry-run --purge-duplicates" if dry else "--purge-duplicates")
-        home = get_vm_home(zone)
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py {flag} 2>&1",
+            "--command", f"cd ~ && python3 news_updater.py {flag} 2>&1",
             "--quiet"], timeout=180)
         tail = (out + err).strip().splitlines()
         tail = tail[-24:] if len(tail) > 24 else tail
-        self._send_json({"ok": ok, "error": (err or "") if not ok else "",
+        self._send_json({"ok": ok, "error": self._ssh_err(ok, out, err),
                          "dry": dry, "output": "\n".join(tail)})
 
     def _handle_regroup_events(self):
@@ -2173,14 +2370,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         dry = bool((data or {}).get("dry"))
         flag = ("--dry-run --regroup-events" if dry else "--regroup-events")
-        home = get_vm_home(zone)
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py {flag} 2>&1",
+            "--command", f"cd ~ && python3 news_updater.py {flag} 2>&1",
             "--quiet"], timeout=600)
         tail = (out + err).strip().splitlines()
         tail = tail[-30:] if len(tail) > 30 else tail
-        self._send_json({"ok": ok, "error": (err or "") if not ok else "",
+        self._send_json({"ok": ok, "error": self._ssh_err(ok, out, err),
                          "dry": dry, "output": "\n".join(tail)})
 
     def _handle_delete_news(self):
@@ -2203,7 +2399,8 @@ class Handler(BaseHTTPRequestHandler):
         def clean(value, allowed, maxlen):
             return "".join(ch for ch in str(value or "") if ch in allowed)[:maxlen]
 
-        ticker = clean(payload.get("ticker"), set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"), 12)
+        # Allow '~' so '<TICKER>~SECTOR' sector-watch rows can be deleted too.
+        ticker = clean(payload.get("ticker"), set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-~"), 24)
         source = clean(payload.get("source"),
                        set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"), 24)
         item_hash = clean(payload.get("item_hash"), set("0123456789abcdef"), 64)
@@ -2211,12 +2408,11 @@ class Handler(BaseHTTPRequestHandler):
         if not ticker or not item_hash:
             self._send_json({"ok": False, "error": "Missing ticker or item hash."})
             return
-        home = get_vm_home(zone)
         mode = "--delete-news-pushed" if pushed else "--delete-news"
         arg = f"{ticker}|{source}|{item_hash}"
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py {mode}='{arg}' 2>&1",
+            "--command", f"cd ~ && python3 news_updater.py {mode}='{arg}' 2>&1",
             "--quiet"], timeout=120)
         text = (out + err).strip()
         deleted = 0
@@ -2265,11 +2461,10 @@ class Handler(BaseHTTPRequestHandler):
         if not running:
             self._send_json({"ok": False, "error": why})
             return
-        home = get_vm_home(zone)
         # A scan is discovery + several searches + 2 AI calls: allow real margin.
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py "
+            "--command", f"cd ~ && python3 news_updater.py "
                          f"--adhoc-scan={ticker}:{days} 2>&1",
             "--quiet"], timeout=900)
         text = (out + err).strip()
@@ -2295,8 +2490,9 @@ class Handler(BaseHTTPRequestHandler):
 
         Runs the updater's --translate-texts mode on the VM, so the API key
         never leaves the server and the panel needs no translation service of
-        its own. Text is passed through a temp file (not the shell) and results
-        come back as JSON.
+        its own. Text is streamed over SSH stdin into a per-call mktemp file
+        (cleaned up on exit), avoiding both concurrent-click races and Windows
+        command-line length limits.
         """
         zone = find_vm_zone()
         if not zone:
@@ -2306,7 +2502,7 @@ class Handler(BaseHTTPRequestHandler):
         if error:
             self._send_json({"ok": False, "error": error}, 400)
             return
-        texts = [str(t) for t in (data or {}).get("texts", []) if str(t).strip()][:20]
+        texts = [str(t)[:500] for t in (data or {}).get("texts", []) if str(t).strip()][:20]
         if not texts:
             self._send_json({"ok": False, "error": "No text given."}, 400)
             return
@@ -2314,15 +2510,13 @@ class Handler(BaseHTTPRequestHandler):
         if not running:
             self._send_json({"ok": False, "error": why})
             return
-        home = get_vm_home(zone)
         payload = json.dumps({"texts": texts}, ensure_ascii=False)
-        # base64 avoids all shell quoting problems with Chinese text.
-        b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
-        cmd = (f"cd {home} && echo '{b64}' | base64 -d > /tmp/nu_texts.json && "
-               f"python3 news_updater.py --translate-texts=/tmp/nu_texts.json 2>&1")
+        cmd = ("cd ~ && tmp=$(mktemp /tmp/nu_texts.XXXXXX.json) && "
+               "trap 'rm -f \"$tmp\"' EXIT && cat > \"$tmp\" && "
+               "python3 news_updater.py --translate-texts=\"$tmp\" 2>&1")
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME, "--command", cmd,
-            "--quiet"], timeout=180)
+            "--quiet"], timeout=180, input_text=payload)
         translations = []
         for line in reversed((out + err).splitlines()):
             line = line.strip()
@@ -2350,10 +2544,9 @@ class Handler(BaseHTTPRequestHandler):
         if not running:
             self._send_json({"ok": False, "error": why})
             return
-        home = get_vm_home(zone)
         ok, out, err = run_gcloud([
             "compute", "ssh", "--zone", zone, VM_NAME,
-            "--command", f"cd {home} && python3 news_updater.py --translate={limit} 2>&1",
+            "--command", f"cd ~ && python3 news_updater.py --translate={limit} 2>&1",
             "--quiet"], timeout=600)
         result = {}
         for line in reversed((out + err).splitlines()):
@@ -2373,6 +2566,13 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if not self._origin_ok():
             return
+        # Mutating routes require application/json so cross-site simple HTML
+        # forms (application/x-www-form-urlencoded / text/plain) are refused.
+        ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json({"ok": False, "error":
+                             "Refused: Content-Type must be application/json."}, 415)
+            return
         if parsed.path == "/api/adhoc_scan":
             self._handle_adhoc_scan()
             return
@@ -2382,9 +2582,6 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/translate_stored":
             self._handle_translate_stored()
             return
-        # Mutating routes are POST-only: a foreign page can still make a simple
-        # POST, but it cannot do so with a JSON content type without a CORS
-        # preflight it will fail, and _origin_ok has already rejected it.
         if parsed.path == "/api/run_now":
             self._handle_run_now(snapshot="snapshot=1" in parsed.query)
             return
@@ -2412,12 +2609,6 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/delete_news":
             self._handle_delete_news()
             return
-        if parsed.path == "/api/translate":
-            self._handle_translate()
-            return
-        if parsed.path == "/api/translate_stored":
-            self._handle_translate_stored()
-            return
         if parsed.path == "/api/upload":
             data, error = self._read_json_body()
             if error:
@@ -2440,6 +2631,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_upload(self, data):
             cfg = load_config(); secrets = load_secrets()
+            read_errors = _current_read_errors()
+            if read_errors:
+                bad = ", ".join(sorted(read_errors))
+                self._send_json({"ok": False, "error":
+                                 f"Refusing to overwrite {bad} because it could not be read "
+                                 f"({next(iter(read_errors.values()))}). Fix the JSON file first."},
+                                409)
+                return
             # Sanitize tickers (A-Z 0-9 . -) - also blocks HTML/JS injection.
             cfg["tickers"] = [
                 ''.join(c for c in t.strip().upper() if c.isascii() and (c.isalnum() or c in '.-'))
@@ -2465,19 +2664,17 @@ class Handler(BaseHTTPRequestHandler):
             # hand-tuned values (initial_lookback_hours, max_items_per_run,
             # seen_retention_days, lookup_refresh_days, ...) instead of
             # silently resetting them on every upload.
-            for key, cast in (("initial_lookback_hours", int), ("max_items_per_run", int),
-                              ("max_digest_items", int), ("lookup_refresh_days", int)):
-                if key in data:
+            for key, lo, hi in (
+                ("initial_lookback_hours", 1, 720),
+                ("max_items_per_run", 1, 500),
+                ("max_digest_items", 1, 100),
+                ("lookup_refresh_days", 1, 365),
+            ):
+                if key in data and data[key] is not None:
                     try:
-                        cfg[key] = cast(data[key])
+                        cfg[key] = max(lo, min(hi, int(data[key])))
                     except (TypeError, ValueError):
                         pass
-            if "seen_retention_days" in data:
-                try:
-                    cfg["seen_retention_days"] = max(int(data.get("news_retention_days", 21)),
-                                                     int(data["seen_retention_days"]))
-                except (TypeError, ValueError):
-                    pass
             cfg["ai_provider"] = data.get("ai_provider", cfg.get("ai_provider", "deepseek"))
             cfg["ai_model"] = data.get("ai_model", cfg.get("ai_model", "deepseek-v4-flash"))
             cfg["ai_base_url"] = data.get("ai_base_url", cfg.get("ai_base_url", "https://api.deepseek.com"))
@@ -2511,27 +2708,42 @@ class Handler(BaseHTTPRequestHandler):
                         emails.append(e)
                 cfg["web_allowed_emails"] = emails
             cfg["push_mode"] = data.get("push_mode", cfg.get("push_mode", "all"))
-            for key, default in (("push_min_score", 7), ("push_min_importance", 5),
-                                 ("push_max_per_ticker", DEFAULT_CONFIG["push_max_per_ticker"]),
-                                 ("news_retention_days", 21),
-                                 ("tavily_max_daily_searches",
-                                  DEFAULT_CONFIG["tavily_max_daily_searches"]),
-                                 ("tavily_max_monthly_searches",
-                                  DEFAULT_CONFIG["tavily_max_monthly_searches"]),
-                                 ("tavily_min_free_items", 4),
-                                 ("deepseek_max_daily_searches",
-                                  DEFAULT_CONFIG["deepseek_max_daily_searches"]),
-                                 ("deepseek_max_monthly_searches",
-                                  DEFAULT_CONFIG["deepseek_max_monthly_searches"])):
-                if key in data:
+            for key, lo, hi in (
+                ("push_min_score", 1, 10),
+                ("push_min_importance", 1, 10),
+                ("push_max_per_ticker", 1, 20),
+                ("news_retention_days", 1, 365),
+                ("tavily_max_daily_searches", 0, 1000),
+                ("tavily_max_monthly_searches", 0, 30000),
+                ("tavily_min_free_items", 0, 50),
+                ("deepseek_max_daily_searches", 0, 2000),
+                ("deepseek_max_monthly_searches", 0, 60000),
+            ):
+                if key in data and data[key] is not None:
                     try:
-                        cfg[key] = int(data[key])
+                        cfg[key] = max(lo, min(hi, int(data[key])))
                     except (TypeError, ValueError):
                         pass
+            # Keep seen_retention_days >= news_retention_days so re-fetched
+            # articles aren't forgotten while still visible in the archive.
+            news_ret = int(cfg.get("news_retention_days") or 21)
+            if "seen_retention_days" in data and data["seen_retention_days"] is not None:
+                try:
+                    cfg["seen_retention_days"] = max(news_ret, min(730, int(data["seen_retention_days"])))
+                except (TypeError, ValueError):
+                    cfg["seen_retention_days"] = max(news_ret, int(cfg.get("seen_retention_days") or news_ret))
+            else:
+                cfg["seen_retention_days"] = max(news_ret, int(cfg.get("seen_retention_days") or news_ret))
             # Strings, so they need their own handling rather than the int loop.
             # An absent key keeps the existing value; an empty one clears it.
             if "web_url" in data:
-                cfg["web_url"] = str(data.get("web_url") or "").strip()
+                wurl = str(data.get("web_url") or "").strip()
+                if wurl and not re.match(r"^https?://", wurl, re.IGNORECASE):
+                    self._send_json({"ok": False, "error":
+                                     "web_url must start with http:// or https:// (or be empty)."},
+                                    400)
+                    return
+                cfg["web_url"] = wurl
                 write_web_url_file(cfg["web_url"])
             # Secrets: ONLY overwrite a key the request actually carries.
             # `data.get(key, "")` used to erase any field the browser did not
@@ -2564,8 +2776,9 @@ class Handler(BaseHTTPRequestHandler):
             # user's edits were in fact saved).
             msg = err or ("" if ok else out)
             if not ok:
-                msg = ("Config saved on this PC, but uploading to the server FAILED. "
-                       "The server is still running the previous configuration.\n\n" + msg)
+                msg = ("Config saved on this PC, but uploading to the server FAILED "
+                       "(some files may have been partially copied; re-upload once the "
+                       "server is reachable).\n\n" + msg)
             self._send_json({"ok": ok, "saved_locally": True, "error": msg,
                              "output": out + err})
 
@@ -2594,8 +2807,9 @@ def main():
         identifies the app.
         """
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{p}/api/ping",
-                                        timeout=3) as resp:
+            # Bypass HTTP_PROXY/HTTPS_PROXY so loopback probes never route via a corporate proxy.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{p}/api/ping", timeout=3) as resp:
                 return b"portfolio-news-updater" in resp.read(200)
         except Exception:
             return False
@@ -2633,8 +2847,10 @@ def main():
                 # serve DIFFERENT urls, so the browser could be showing an older
                 # instance while edits go to the newer one - which looks exactly
                 # like "the buttons stopped working". This bit me once already.
+                url = f"http://localhost:{candidate}"
+                write_panel_url(url)
                 print("=" * 56)
-                print(f" A panel is ALREADY running on http://localhost:{candidate}")
+                print(f" A panel is ALREADY running on {url}")
                 print(" Nothing was started, to avoid two panels fighting.")
                 print(" Close the existing panel window (or: taskkill /F /IM python.exe)")
                 print(" and run start_cloud.bat again.")
@@ -2652,11 +2868,7 @@ def main():
     url = f"http://localhost:{port}"
     # Record the REAL url so start_cloud.bat opens this panel and not whatever
     # else happens to be listening on the default port.
-    try:
-        with open(os.path.join(BASE_DIR, PANEL_URL_FILE), "w", encoding="utf-8") as f:
-            f.write(url)
-    except OSError:
-        pass
+    write_panel_url(url)
     print(f"PortfolioNewsUpdater panel: {url}")
     # Keep the news-page link easy to find: write it beside panel_url.txt at
     # every start, so it survives even if the config is edited by hand.
@@ -2666,7 +2878,7 @@ def main():
             write_web_url_file(web)
             print(f"News web app: {web}   (also in {WEB_URL_FILE})")
         else:
-            print(f"No news-page link set yet - add \"web_url\" to config_local.json.")
+            print("No news-page link set yet - add \"web_url\" to config_local.json.")
     except Exception:
         pass
     print("Press Ctrl+C to stop.")

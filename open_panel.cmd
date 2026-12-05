@@ -41,7 +41,7 @@ for /L %%i in (1,1,20) do (
 REM Strip a UTF-8 BOM or stray quotes/whitespace a previous write may leave.
 if defined URL set "URL=!URL:"=!"
 if defined URL set "URL=!URL: =!"
-for /f "tokens=* delims=ï»¿" %%A in ("!URL!") do set "URL=%%A"
+if defined URL if not "!URL:http=!"=="!URL!" set "URL=http!URL:*http=!"
 
 if not defined URL (
   echo [open_panel] panel_url.txt not found after 20s - falling back to port 8001.

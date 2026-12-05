@@ -64,7 +64,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from datetime import datetime, time as dtime, timedelta
+from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import feedparser
@@ -578,13 +578,30 @@ def _is_date_only(s):
     return bool(re.fullmatch(r"\d{4}[-/]\d{2}[-/]\d{2}", s))
 
 
+_NAMED_TZ_OFFSETS = {
+    "UTC": timezone.utc,
+    "GMT": timezone.utc,
+    "UT": timezone.utc,
+    "EDT": timezone(timedelta(hours=-4)),
+    "EST": timezone(timedelta(hours=-5)),
+    "CDT": timezone(timedelta(hours=-5)),
+    "CST": timezone(timedelta(hours=-6)),
+    "MDT": timezone(timedelta(hours=-6)),
+    "MST": timezone(timedelta(hours=-7)),
+    "PDT": timezone(timedelta(hours=-7)),
+    "PST": timezone(timedelta(hours=-8)),
+    "HKT": timezone(timedelta(hours=8)),
+    "SGT": timezone(timedelta(hours=8)),
+}
+
+
 def _parse_pub(s, naive_tz=EASTERN):
     """
     Parse a publish-date string to an aware datetime (Eastern), or None.
     Handles the formats the sources actually emit:
       - ISO 8601 with or without fractional seconds, 'Z' or offsets
         (Tavily: 2026-08-15T10:22:33.123Z)
-      - 'YYYY-MM-DD HH:MM:SS' / 'YYYY-MM-DD' / 'YYYY/MM/DD ...'
+      - 'YYYY-MM-DD HH:MM:SS' / 'YYYY-MM-DD' / 'YYYY/MM/DD ...' / 'YYYY/MM/DD'
       - RFC 822 / RFC 1123 (Google News RSS: 'Sat, 15 Aug 2026 05:00:00 GMT')
     Naive dates are assumed to be 'naive_tz' (Eastern by default; Chinese
     sources pass Asia/Shanghai - see _zh_date_to_et). A DATE-ONLY value is
@@ -603,7 +620,31 @@ def _parse_pub(s, naive_tz=EASTERN):
         return dt.astimezone(EASTERN)
     except Exception:
         pass
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d %H:%M:%S",
+    # RFC 822 / RFC 1123 (handles numeric offsets + standard zone names like
+    # GMT/UTC/EDT/EST/PDT/PST even on a UTC Linux VM where strptime("%Z") fails).
+    if "," in s:
+        try:
+            from email.utils import parsedate_to_datetime
+            dt = parsedate_to_datetime(s)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    tz_tok = s.split()[-1].upper()
+                    dt = dt.replace(tzinfo=_NAMED_TZ_OFFSETS.get(tz_tok, naive_tz))
+                return dt.astimezone(EASTERN)
+        except Exception:
+            pass
+        # Fallback for RFC-like strings with named tz abbreviations strptime
+        # rejects on a UTC VM (e.g., "Sat, 15 Aug 2026 05:00:00 PDT").
+        m_tz = re.match(r"^(.+?)\s+([A-Za-z]{2,4})$", s)
+        if m_tz and m_tz.group(2).upper() in _NAMED_TZ_OFFSETS:
+            tz_obj = _NAMED_TZ_OFFSETS[m_tz.group(2).upper()]
+            for fmt in ("%a, %d %b %Y %H:%M:%S", "%d %b %Y %H:%M:%S"):
+                try:
+                    dt = datetime.strptime(m_tz.group(1).strip(), fmt).replace(tzinfo=tz_obj)
+                    return dt.astimezone(EASTERN)
+                except Exception:
+                    continue
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d",
                 # Numeric offsets BEFORE the named-zone form: strptime drops the
                 # zone for %Z and returns a naive datetime, which used to be
                 # stamped with naive_tz - so every Tavily "… GMT" timestamp was
@@ -616,12 +657,9 @@ def _parse_pub(s, naive_tz=EASTERN):
             dt = datetime.strptime(s, fmt)
             if dt.tzinfo is None:
                 tz = naive_tz
-                # A named zone strptime could not resolve: GMT/UTC really are
-                # UTC, so do not relabel them as Eastern.
                 if fmt.endswith("%Z"):
-                    upper = s.upper()
-                    if "GMT" in upper or "UTC" in upper:
-                        tz = ZoneInfo("UTC")
+                    tz_tok = s.split()[-1].upper()
+                    tz = _NAMED_TZ_OFFSETS.get(tz_tok, tz)
                 dt = dt.replace(tzinfo=tz)
                 if date_only:
                     dt = dt.replace(hour=NOON_HOUR, minute=0, second=0)
@@ -840,7 +878,7 @@ def build_quiet_heartbeat(record, streak, history, label=""):
         lines.append(src)
     lines += ["",
               "Nothing to fix \u2014 the scheduled runs completed; it is just a "
-              "quiet news stretch. Runs continue at 09:15 / 17:00 ET, Mon\u2013Fri."]
+              "quiet news stretch. Runs continue at 00:00 / 09:15 ET, Mon\u2013Fri."]
     return "\n".join(lines)
 
 
@@ -908,7 +946,7 @@ def source_health_warnings(source_stats, history=None, runs=SOURCE_SILENT_RUNS):
         # freshly deployed field would warn on its first run.
         if len(recent) < max(1, runs - 1) or not seen or any(not s for s in seen):
             continue
-        if all(s.get("fetched") == 0 for s in seen):
+        if all(s.get("fetched") == 0 and not s.get("failed") for s in seen):
             out.append(f"{name} kept 0 items across {len(seen) + 1} runs - it may be "
                        f"broken (the delta still advances, so nothing is retried).")
     return out
@@ -993,7 +1031,8 @@ def _db():
     # the staging table below), and the other outlets' links, so the archive
     # still shows that a story was widely reported without storing 12 rows.
     for _col, _decl in (("sources_count", "INTEGER DEFAULT 1"),
-                        ("also_seen", "TEXT")):
+                        ("also_seen", "TEXT"),
+                        ("delivery_failed", "INTEGER DEFAULT 0")):
         try:
             conn.execute(f"ALTER TABLE news ADD COLUMN {_col} {_decl}")
         except Exception:
@@ -1077,12 +1116,14 @@ def _norm_cn_num(s):
 
 
 _EVENT_PERIOD_PATTERNS = [
-    # Q2 2026 / 2Q26 / 2026 Q2 / 2026年第二季度 / 第二季度
+    # Q2 2026 / 2Q26 / 2Q 2026 / 2026 Q2 / 2026年(第)二季度 / 第二季度
     (r"\b(?:Q|q)([1-4])\s*(?:FY)?\s*(20\d{2})\b",
      lambda m: f"{m.group(2)}Q{m.group(1)}"),
+    (r"\b([1-4])(?:Q|q)\s*(?:FY)?\s*(?:20)?(\d{2})\b",
+     lambda m: f"20{m.group(2)}Q{m.group(1)}"),
     (r"\b(20\d{2})\s*(?:FY)?\s*(?:Q|q)([1-4])\b",
      lambda m: f"{m.group(1)}Q{m.group(2)}"),
-    (r"(20\d{2})\s*年\s*第\s*([一二三四1-4])\s*季度",
+    (r"(20\d{2})\s*年\s*第?\s*([一二三四1-4])\s*季度",
      lambda m: f"{m.group(1)}Q{_norm_cn_num(m.group(2))}"),
     (r"第\s*([一二三四1-4])\s*季度",
      lambda m: f"Q{_norm_cn_num(m.group(1))}"),
@@ -1137,7 +1178,7 @@ _EVENT_NAME_PATTERNS = [
     (r"share (?:issuance|placement)|配股|增发|供股", "shareissue"),
     (r"dividend|分红|派息", "dividend"),
     (r"share repurchase|buyback|回购", "buyback"),
-    (r"extraordinary general meeting|EGM|临时股东大会|股东特别大会", "egm"),
+    (r"extraordinary general meeting|\bEGM\b|临时股东大会|股东特别大会", "egm"),
 ]
 
 
@@ -1190,7 +1231,9 @@ def canonical_url(item):
         raw = base64.urlsafe_b64decode(seg)
     except Exception:
         return ""
-    found = re.findall(rb"https?://[^\s\"'<>\x00-\x1f]{6,600}", raw)
+    # Printable ASCII URL bytes only: excludes protobuf varint/tag high bytes
+    # (\x7f-\xff) that otherwise decode into trailing \ufffd garbage.
+    found = re.findall(rb"https?://[^\s\"'<>\x00-\x1f\x7f-\xff]{6,600}", raw)
     if not found:
         return ""
     return max(found, key=len).decode("utf-8", "replace").rstrip("\\\x01\x02\x03 ")
@@ -1201,17 +1244,18 @@ def story_key(item):
     Stable key for the repeat gate.
 
     Preference order:
-      1. the canonical URL when the real target is recoverable (identical page);
+      1. the canonical URL when the real target is recoverable (uses the SAME
+         'u:' prefix as a direct URL so Google News and direct links match);
       2. domain + normalised title when the feed told us the origin outlet -
          this is what lets a Google News link and the outlet's own article
-         resolve to the same key even though their URLs share nothing;
+         resolve to the same key via _story_keys();
       3. the raw URL;
       4. a hash of the normalised title, so a re-published story under a new URL
          still matches by headline.
     """
     canon = canonical_url(item)
     if canon:
-        return "c:" + hashlib.sha256(canon.lower().encode("utf-8")).hexdigest()[:32]
+        return "u:" + hashlib.sha256(canon.lower().encode("utf-8")).hexdigest()[:32]
     title = _clean_title(item.get("title", ""))
     domain = _domain_of(item.get("origin") or "")
     if domain and title:
@@ -1221,6 +1265,22 @@ def story_key(item):
     if url:
         return "u:" + hashlib.sha256(url.lower().encode("utf-8")).hexdigest()[:32]
     return "t:" + hashlib.sha256(title.encode("utf-8")).hexdigest()[:32]
+
+
+def _story_keys(item):
+    """Primary story_key plus any domain+title alias key for cross-source matching."""
+    keys = [story_key(item)]
+    title = _clean_title(item.get("title", ""))
+    url = canonical_url(item) or str(item.get("url") or "").strip()
+    domain = _domain_of(item.get("origin") or "")
+    if not domain and url and "news.google.com" not in url.lower():
+        domain = _domain_of(url)
+    if domain and title:
+        dk = "d:" + hashlib.sha256(
+            (domain + "|" + title).encode("utf-8")).hexdigest()[:32]
+        if dk not in keys:
+            keys.append(dk)
+    return keys
 
 
 def _domain_of(url):
@@ -1267,8 +1327,11 @@ def _story_already_pushed(conn, item, now, event_window_days=None):
     """
     ticker = item.get("ticker", "")
     try:
-        row = conn.execute("SELECT 1 FROM pushed_stories WHERE ticker=? AND story_key=?",
-                           (ticker, story_key(item))).fetchone()
+        keys = _story_keys(item)
+        marks = ",".join("?" * len(keys))
+        row = conn.execute(
+            f"SELECT 1 FROM pushed_stories WHERE ticker=? AND story_key IN ({marks})",
+            (ticker, *keys)).fetchone()
         if row:
             return True
         # (2) Event-level guard.
@@ -1292,12 +1355,20 @@ def _story_already_pushed(conn, item, now, event_window_days=None):
             (ticker, cutoff, PUSH_REPEAT_HISTORY)).fetchall()
     except Exception:
         return False
-    tok_new = item.get("_story_tokens") or story_tokens(item.get("title", ""))
+    raw_new = item.get("title") or item.get("title_en") or ""
+    tok_new = item.get("_story_tokens") or story_tokens(raw_new)
     if not tok_new:
         return False
     for (title,) in rows:
-        known = story_tokens(title or "")
-        if known and _jaccard(tok_new, known) >= PUSH_REPEAT_JACCARD:
+        old_title = title or ""
+        if _conflicting_symbols(raw_new, old_title):
+            continue
+        known = story_tokens(old_title)
+        if not known:
+            continue
+        if _opposite_polarity(tok_new, known) or _conflicting_actors(tok_new, known):
+            continue
+        if _jaccard(tok_new, known) >= PUSH_REPEAT_JACCARD:
             return True
     return False
 
@@ -1429,7 +1500,12 @@ def _event_groups(items, drop_known=True):
         if not it.get("_number"):
             it["_number"] = per_ticker_idx[tk]
         by_num[(tk, it["_number"])] = it
+    def _is_dropped_root(cand):
+        return (cand.get("relevant") is False
+                or (cand.get("is_known") and drop_known))
+
     dropped, copies = [], {}
+    promoted_roots = set()
     for it in items:
         if it.get("relevant") is False:
             it["_drop_reason"] = "ai_irrelevant"
@@ -1441,15 +1517,28 @@ def _event_groups(items, drop_known=True):
             continue
         if it.get("is_dup"):
             tk = str(it.get("ticker") or "")
-            canon = by_num.get((tk, it.get("_dup_of")))
-            if canon is not None and canon is not it:
-                copies.setdefault(id(canon), []).append(it)
+            cur = it
+            visited = {id(cur)}
+            root = None
+            while cur.get("is_dup") and id(cur) not in promoted_roots:
+                nxt = by_num.get((tk, cur.get("_dup_of")))
+                if nxt is None or id(nxt) in visited:
+                    root = None
+                    break
+                visited.add(id(nxt))
+                cur = nxt
+                if not cur.get("is_dup") or id(cur) in promoted_roots:
+                    root = cur
+                    break
+            if root is not None and root is not it and not _is_dropped_root(root):
+                copies.setdefault(id(root), []).append(it)
                 it["_drop_reason"] = "same_event"
                 dropped.append(it)
                 continue
-            # duplicate_of points nowhere usable -> treat it as its own event
-            # rather than losing it.
+            # duplicate_of points nowhere usable, forms a cycle, or points to a
+            # dropped item -> promote this item as its own canonical event.
             it["is_dup"] = False
+            promoted_roots.add(id(it))
     canon_ids = {id(it) for it in items
                  if it not in dropped}
     canonical = [it for it in items if id(it) in canon_ids]
@@ -1470,7 +1559,7 @@ def _event_groups(items, drop_known=True):
     return canonical, dropped
 
 
-def promote_run(conn, items, run_id=None, tickers=None):
+def promote_run(conn, items, run_id=None, tickers=None, staging_ids=None):
     """
     Promote the canonical item of each event into `news`; drop its copies.
 
@@ -1478,7 +1567,8 @@ def promote_run(conn, items, run_id=None, tickers=None):
     row has to exist for the update to land).
     Returns (promoted, merged_copies, already_delivered).
     """
-    if NO_WRITE or conn is None or (not items and not (run_id and tickers)):
+    if NO_WRITE or conn is None or (not items and not staging_ids
+                                    and not (run_id and tickers)):
         return 0, 0, 0
     canonical, dropped = _event_groups(items) if items else ([], [])
     known = sum(1 for it in dropped
@@ -1486,7 +1576,6 @@ def promote_run(conn, items, run_id=None, tickers=None):
     copies = sum(1 for it in dropped
                  if it.get("_drop_reason") == "same_event")
     for it in canonical:
-        row = dict(it)
         insert_news(conn, it)          # carries sources_count / also_seen
         if it.get("sources_count", 1) > 1:
             try:
@@ -1500,26 +1589,31 @@ def promote_run(conn, items, run_id=None, tickers=None):
             except sqlite3.Error:
                 pass
         it["_promoted"] = True
-    # Mark ONLY the staged rows handled by THIS promotion pass (scoped by
-    # ticker / staging_id). Previously `WHERE run_id=?` ran during macro
-    # promotion BEFORE per-ticker AI analysis, marking every un-analyzed
-    # per-ticker staged row as promoted=1 and defeating crash recovery.
+    # Mark ONLY the exact staged rows handled by THIS promotion pass.
+    # Prefer explicit staging row IDs over (run_id, ticker) so sub-pipelines
+    # sharing a ticker (e.g., sector_watch vs stock news, or MACRO vs GLOBAL)
+    # never prematurely mark un-analyzed rows as promoted=1.
     try:
+        sup_ids = {int(sid) for it in (items or [])
+                   for sid in (it.get("_superseded_staging_ids") or []) if sid}
+        ids = sorted({int(sid) for sid in (staging_ids or []) if sid}
+                     | {int(it.get("_staging_id")) for it in (items or [])
+                        if it.get("_staging_id")}
+                     | sup_ids)
         handled_tickers = sorted({str(t) for t in (tickers or []) if t}
                                  | {str(it.get("ticker") or "")
-                                    for it in items if it.get("ticker")})
-        ids = [it.get("_staging_id") for it in items if it.get("_staging_id")]
-        if run_id and handled_tickers:
+                                    for it in (items or []) if it.get("ticker")})
+        if ids:
+            for i in range(0, len(ids), 200):
+                chunk = ids[i:i + 200]
+                conn.execute("UPDATE staging SET promoted=1 WHERE id IN (%s)"
+                             % ",".join("?" * len(chunk)), chunk)
+        elif run_id and handled_tickers:
             placeholders = ",".join("?" * len(handled_tickers))
             conn.execute(
                 f"UPDATE staging SET promoted=1 WHERE run_id=? "
                 f"AND ticker IN ({placeholders})",
                 (run_id, *handled_tickers))
-        elif ids:
-            for i in range(0, len(ids), 200):
-                chunk = ids[i:i + 200]
-                conn.execute("UPDATE staging SET promoted=1 WHERE id IN (%s)"
-                             % ",".join("?" * len(chunk)), chunk)
         elif run_id:
             conn.execute("UPDATE staging SET promoted=1 WHERE run_id=?", (run_id,))
         conn.commit()
@@ -1631,11 +1725,15 @@ def update_news_ai(conn, item):
     if NO_WRITE:
         return
     h = _hash_of(item)
+    # When AI was unavailable, leave `importance` as NULL so rescue_orphans()
+    # re-queues the row on the next run instead of letting prune_db() drop it
+    # as low-score junk.
+    imp = None if item.get("_ai_unavailable") else item.get("importance")
     conn.execute(
         "UPDATE news SET title_en=?, summary=?, category=?, importance=?, "
         "sentiment=?, reason=?, impact=? WHERE ticker=? AND source=? AND item_hash=?",
         (item.get("title_en", ""), item.get("summary", ""),
-         item.get("category", "other"), item.get("importance"),
+         item.get("category", "other"), imp,
          item.get("sentiment", "neutral"), item.get("reason", ""),
          item.get("impact", ""),
          item["ticker"], item["source"], h),
@@ -1643,45 +1741,116 @@ def update_news_ai(conn, item):
     conn.commit()
 
 
-def mark_pushed(conn, item, pushed):
-    """Set the pushed flag (1 = went to the Telegram digest)."""
+def mark_pushed(conn, item, pushed, delivery_failed=False):
+    """Set the pushed flag (1 = went to the Telegram digest) and retry flag."""
     if NO_WRITE:
         return
     h = _hash_of(item)
-    conn.execute(
-        "UPDATE news SET pushed=? WHERE ticker=? AND source=? AND item_hash=?",
-        (1 if pushed else 0, item["ticker"], item["source"], h),
-    )
+    df = 1 if (delivery_failed and not pushed) else 0
+    try:
+        conn.execute(
+            "UPDATE news SET pushed=?, delivery_failed=? "
+            "WHERE ticker=? AND source=? AND item_hash=?",
+            (1 if pushed else 0, df, item["ticker"], item["source"], h),
+        )
+    except sqlite3.OperationalError:
+        conn.execute(
+            "UPDATE news SET pushed=? WHERE ticker=? AND source=? AND item_hash=?",
+            (1 if pushed else 0, item["ticker"], item["source"], h),
+        )
     conn.commit()
 
 
-def persist_push_state(conn, pending, delivered, now=None):
+def persist_push_state(conn, pending, delivered, now=None, failed_sections=None):
     """
     Write delivery state ONLY for the sections Telegram actually accepted.
 
     'pending' maps a section name -> (all_items, pushed_subset). Each group's
     rows are written (1 for the subset, 0 for the rest) but only when that
-    section was really delivered; a failed or unsent section leaves every row
-    un-pushed so the next run can deliver it, and only delivered items enter the
-    repeat/event ledger.
-
-    This used to run BEFORE the send, so a Telegram failure (bad token, 429, a
-    timeout - send_telegram has no retry) or a kill mid-run silently swallowed
-    that window: the rows were marked pushed, the ledger suppressed the story
-    for 7-21 days, and the run still reported sent_items as if it had arrived.
+    section was really delivered; a failed section marks its selected subset
+    with delivery_failed=1 so the next run retries delivery without re-scoring,
+    and only delivered items enter the repeat/event ledger.
     Returns the number of items that were really sent.
     """
     sent = 0
+    failed = set(failed_sections or ())
     for name, pair in (pending or {}).items():
         group, subset = pair if pair else ([], [])
         ok = name in (delivered or set())
+        is_failed = (not ok) and (name in failed)
         chosen = {id(it) for it in (subset or [])}
-        for it in (group or []):
-            mark_pushed(conn, it, bool(ok and id(it) in chosen))
+        seen_ids = set()
+        for it in list(group or []) + list(subset or []):
+            if id(it) in seen_ids:
+                continue
+            seen_ids.add(id(it))
+            in_subset = id(it) in chosen
+            mark_pushed(conn, it, bool(ok and in_subset),
+                        delivery_failed=bool(is_failed and in_subset))
         if ok and subset:
             record_pushed_stories(conn, subset, now=now)
             sent += len(subset)
     return sent
+
+
+def rescue_failed_deliveries(conn, config):
+    """Re-queue previously AI-scored rows whose Telegram delivery failed.
+
+    Preserves their existing AI score/summary so retries cost zero LLM tokens.
+    """
+    if conn is None:
+        return []
+    configured = [str(t).strip().upper() for t in (config.get("tickers") or [])
+                  if str(t).strip()]
+    allowed = sorted(set(configured) | set(PSEUDO_TICKERS))
+    if not allowed:
+        return []
+    cutoff = (datetime.now(EASTERN)
+              - timedelta(days=NEWS_RETENTION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        marks = ",".join("?" * len(allowed))
+        rows = conn.execute(
+            "SELECT ticker, source, item_hash, title_raw, title_en, summary, "
+            "snippet, category, importance, sentiment, reason, impact, url, "
+            "published_at, first_seen, lang, COALESCE(sources_count, 1) "
+            "FROM news WHERE delivery_failed=1 AND pushed=0 "
+            "AND importance IS NOT NULL AND first_seen >= ? "
+            "AND UPPER(ticker) IN (" + marks + ") "
+            "ORDER BY first_seen DESC LIMIT 40",
+            tuple([cutoff] + allowed),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    items = []
+    for (tk, src, h, tr, te, summ, snip, cat, imp, sent, rsn, impct, url,
+         pub, fseen, lang, scnt) in rows:
+        items.append({
+            "source": src,
+            "ticker": tk,
+            "id": h,
+            "_hash": h,
+            "title": tr or "",
+            "title_en": te or tr or "",
+            "summary": summ or "",
+            "snippet": snip or "",
+            "category": cat or "other",
+            "importance": imp,
+            "sentiment": sent or "neutral",
+            "reason": rsn or "",
+            "impact": impct or "",
+            "url": url or "",
+            "date": pub or "",
+            "published_at": pub or "",
+            "first_seen": fseen or "",
+            "lang": lang or "en",
+            "sources_count": scnt or 1,
+            "push": True,
+            "relevant": True,
+            "rescued": True,
+            "_delivery_retry": True,
+            "_story_tokens": story_tokens(tr or te or ""),
+        })
+    return items
 
 
 def list_news(conn, ticker=None, limit=300):
@@ -1762,6 +1931,7 @@ def delete_news_item(conn, ticker, source="", item_hash="", title="", url="",
             for (u, tr, te) in rows:
                 keys = set()
                 if u:
+                    keys.update(_story_keys({"ticker": ticker, "url": u, "title": tr or te or ""}))
                     keys.add(story_key({"ticker": ticker, "url": u, "title": ""}))
                 if tr:
                     keys.add(story_key({"ticker": ticker, "url": "", "title": tr}))
@@ -1772,6 +1942,15 @@ def delete_news_item(conn, ticker, source="", item_hash="", title="", url="",
                         "DELETE FROM pushed_stories WHERE ticker=? AND story_key=?",
                         (ticker, sk))
                     result["ledger_removed"] += c2.rowcount
+                # Opaque Google News rows store a 'd:<origin|title>' key in
+                # pushed_stories, while `news` does not retain `origin`. Match
+                # on the recorded title as well so deleting them clears the ledger.
+                titles_to_clear = {t[:300] for t in (tr, te) if t}
+                for tmatch in titles_to_clear:
+                    c2b = conn.execute(
+                        "DELETE FROM pushed_stories WHERE ticker=? AND title=?",
+                        (ticker, tmatch))
+                    result["ledger_removed"] += c2b.rowcount
                 # Event-level memory (any row for this event, however stored).
                 ev = event_key({"title": tr or te or "", "title_en": te or ""})
                 if ev:
@@ -1804,22 +1983,29 @@ def acquire_run_lock():
     if NO_WRITE:
         return "unavailable", None
     try:
+        import errno
         import fcntl  # POSIX only; the updater runs on the Linux VM
     except Exception:
         return "unavailable", None
     try:
-        fh = open(os.path.join(BASE_DIR, RUN_LOCK_FILE), "w")
+        # Open without truncating ("a+") so a contended second process never
+        # wipes the active holder's PID before flock fails.
+        fh = open(os.path.join(BASE_DIR, RUN_LOCK_FILE), "a+")
     except Exception:
         return "unavailable", None
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
         fh.close()
-        return "busy", None
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return "busy", None
+        return "unavailable", None
     except Exception:
         fh.close()
         return "unavailable", None
     try:
+        fh.seek(0)
+        fh.truncate()
         fh.write(str(os.getpid()))
         fh.flush()
     except Exception:
@@ -1898,7 +2084,7 @@ def prune_unconfigured_tickers(conn, configured, dry_run=False):
     return removed
 
 
-def prune_db(conn):
+def prune_db(conn, config=None):
     """
     Rolling cleanup, run on every run:
       - DELETE news rows older than NEWS_RETENTION_DAYS (default 21) so the DB
@@ -1906,12 +2092,8 @@ def prune_db(conn):
       - DELETE seen hashes older than SEEN_RETENTION_DAYS (default 21, same as
         news) so a recycled re-publication is treated as fresh again after the
         window (the `seen` ledger also powers the semantic-dedup history).
-      - DELETE pushed_stories entries older than EVENT_REPEAT_WINDOW_DAYS * 3.
-        That table is the repeat/event gate's memory and was NEVER pruned: rows
-        accumulate forever (~55 pushes / 10 days = ~2,000 rows/year), because a
-        new URL for the same event inserts a new row. Keeping a few multiples of
-        the event window preserves the gate's behaviour exactly (an event only
-        suppresses within event_repeat_window_days) while bounding growth.
+      - DELETE pushed_stories entries older than max(news_retention_days,
+        event_repeat_window_days * 3).
       - VACUUM when the file exceeds DB_SIZE_LIMIT_BYTES (deletes alone don't
         physically shrink a SQLite file).
     Returns (rows_deleted, vacuumed) for logging.
@@ -1921,12 +2103,16 @@ def prune_db(conn):
     if NO_WRITE:
         return rows_deleted, vacuumed
     try:
-        cutoff_news = (datetime.now(EASTERN) - timedelta(days=NEWS_RETENTION_DAYS)) \
+        cfg = config or {}
+        news_days = max(1, _cfg_int(cfg, "news_retention_days", NEWS_RETENTION_DAYS))
+        seen_days = max(news_days, _cfg_int(cfg, "seen_retention_days", SEEN_RETENTION_DAYS))
+        ev_days = max(1, _cfg_int(cfg, "event_repeat_window_days", EVENT_REPEAT_WINDOW_DAYS))
+        pushed_days = max(news_days, ev_days * 3)
+        cutoff_news = (datetime.now(EASTERN) - timedelta(days=news_days)) \
             .strftime("%Y-%m-%d %H:%M:%S")
-        cutoff_seen = (datetime.now(EASTERN) - timedelta(days=SEEN_RETENTION_DAYS)) \
+        cutoff_seen = (datetime.now(EASTERN) - timedelta(days=seen_days)) \
             .strftime("%Y-%m-%d %H:%M:%S")
-        cutoff_pushed = (datetime.now(EASTERN)
-                         - timedelta(days=max(1, EVENT_REPEAT_WINDOW_DAYS) * 3)) \
+        cutoff_pushed = (datetime.now(EASTERN) - timedelta(days=pushed_days)) \
             .strftime("%Y-%m-%d %H:%M:%S")
         cur = conn.execute("DELETE FROM news WHERE first_seen < ?", (cutoff_news,))
         rows_deleted += cur.rowcount
@@ -1997,13 +2183,14 @@ def rescue_orphans(conn, config):
     # user no longer follows.
     configured = [str(t).strip().upper()
                   for t in (config.get("tickers") or []) if str(t).strip()]
-    if not configured:
+    allowed = list(dict.fromkeys(configured + list(PSEUDO_TICKERS)))
+    if not allowed:
         return []
     cutoff = (datetime.now(EASTERN)
               - timedelta(days=NEWS_RETENTION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
     limit = ORPHAN_RESCUE_LIMIT
     try:
-        marks = ",".join("?" * len(configured))
+        marks = ",".join("?" * len(allowed))
         rows = conn.execute(
             "SELECT ticker, source, item_hash, title_raw, url, snippet, lang, "
             "published_at, first_seen FROM news "
@@ -2011,7 +2198,7 @@ def rescue_orphans(conn, config):
             "AND COALESCE(rescues, 0) < ? "
             "AND UPPER(ticker) IN (" + marks + ") "
             "ORDER BY first_seen DESC LIMIT ?",
-            tuple([cutoff, ORPHAN_MAX_RESCUES] + configured + [limit]),
+            tuple([cutoff, ORPHAN_MAX_RESCUES] + allowed + [limit]),
         ).fetchall()
     except Exception as exc:
         print(f"  [warn] orphan-rescue query failed: {exc}", file=sys.stderr)
@@ -2244,35 +2431,36 @@ def stale_fiscal_period(text, now=None, max_age_days=None):
         return False
     now = now or datetime.now(EASTERN)
     limit = PERIOD_STALE_DAYS if max_age_days is None else float(max_age_days)
+    end_dates = []
     for pat in _PERIOD_RES:
-        m = pat.search(t)
-        if not m:
-            continue
-        quarter = year = None
-        for g in m.groups():
-            if not g:
+        for m in pat.finditer(t):
+            quarter = year = None
+            for g in m.groups():
+                if not g:
+                    continue
+                word = str(g).lower()
+                if word in _EN_ORD:
+                    quarter = _EN_ORD[word]
+                elif re.fullmatch(r"[1-4一二三四]", str(g)):
+                    quarter = _ZH_NUM.get(str(g))
+                elif re.fullmatch(r"20\d{2}", str(g)):
+                    year = int(g)
+            if year is None:
                 continue
-            word = str(g).lower()
-            if word in _EN_ORD:
-                quarter = _EN_ORD[word]
-            elif re.fullmatch(r"[1-4一二三四]", str(g)):
-                quarter = _ZH_NUM.get(str(g))
-            elif re.fullmatch(r"20\d{2}", str(g)):
-                year = int(g)
-        if year is None:
-            continue
-        if quarter:
-            month = quarter * 3
-            if month == 12:
-                end = datetime(year, 12, 31, tzinfo=EASTERN)
+            if quarter:
+                month = quarter * 3
+                if month == 12:
+                    end = datetime(year, 12, 31, tzinfo=EASTERN)
+                else:
+                    # Last day of the quarter's final month (Q2 -> 30 June).
+                    end = datetime(year, month + 1, 1, tzinfo=EASTERN) - timedelta(days=1)
             else:
-                # Last day of the quarter's final month (Q2 -> 30 June).
-                end = datetime(year, month + 1, 1, tzinfo=EASTERN) - timedelta(days=1)
-        else:
-            end = datetime(year, 12, 31, tzinfo=EASTERN)
-        if (now - end).days > limit:
-            return True
-    return False
+                end = datetime(year, 12, 31, tzinfo=EASTERN)
+            end_dates.append(end)
+    if not end_dates:
+        return False
+    # Judge comparative headlines ("Q3 2026 vs FY2025") by the NEWEST period named.
+    return (now - max(end_dates)).days > limit
 
 
 # ---------------------------------------------------------------------------
@@ -2284,7 +2472,7 @@ def stale_fiscal_period(text, now=None, max_age_days=None):
 # inside story titles.
 _TITLE_NOISE_RE = re.compile(
     r"(?i)\b(h1|q[1-4]|fy\s?\d{2}|20\d{2})\b|谷歌新闻|新浪财经|网易订阅|"
-    r"东方财富|腾讯新闻|搜狐|百度|今日头条|- ?[^-]{2,28}$|\| ?[^|]{2,28}$")
+    r"东方财富|腾讯新闻|搜狐|百度|今日头条|\s+[-–—]\s+[^-–—]{2,28}$|\s+\|\s+[^|]{2,28}$")
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
     "at", "by", "as", "is", "are", "its", "it", "after", "before", "from",
@@ -2302,6 +2490,9 @@ def _clean_title(title):
     return t.strip(" -|·—–:：,，。.")
 
 
+_SHORT_STORY_TOKENS = frozenset({"up", "sp", "s&p"})
+
+
 def story_tokens(title):
     """
     Comparable token set for a headline: latin words + CJK bigrams.
@@ -2315,8 +2506,8 @@ def story_tokens(title):
     if not t:
         return set()
     tokens = set()
-    for w in re.findall(r"[a-z0-9][a-z0-9.%]*", t):
-        if len(w) >= 3 and w not in _STOPWORDS:
+    for w in re.findall(r"s&p|[a-z0-9][a-z0-9.%]*", t):
+        if (len(w) >= 3 or w in _SHORT_STORY_TOKENS) and w not in _STOPWORDS:
             tokens.add(w)
     for run in re.findall(r"[\u4e00-\u9fff]+", t):
         if len(run) == 1:
@@ -2553,10 +2744,14 @@ def _dup_pair_matches(row_a, row_b, allow_pushed_victim=False):
     if _conflicting_symbols(title_a, title_b):
         return False
     ta, tb = story_tokens(title_a), story_tokens(title_b)
+    if not ta or not tb:
+        return False
     if _opposite_polarity(ta, tb):
         return False
     if _conflicting_actors(ta, tb):
         return False
+    if min(len(ta), len(tb)) < 3:
+        return ta == tb
     return _duplicate_similarity(ta, tb) >= DUP_PURGE_SIMILARITY
 
 
@@ -2726,7 +2921,8 @@ def regroup_events(conn, ticker=None, dry_run=True, config=None, secrets=None,
             "exactly once. Put a single id in its own group when it is its own "
             "event.\n\nHEADLINES:\n" + json.dumps(listing, ensure_ascii=False))
         content = _chat(base, model, key,
-                        "You are a precise JSON-returning news editor.", prompt)
+                        "You are a precise JSON-returning news editor.", prompt,
+                        allow_ai=True)
         parsed = _parse_json_object(content) if content else None
         if not parsed or not isinstance(parsed.get("groups"), list):
             return groups, victims, f"AI returned nothing usable for {tk}"
@@ -2765,9 +2961,10 @@ def dedupe_same_story(items):
     `_superseded` - they are still analysed and stored for browsing, but they
     can never occupy a digest seat. Returns (kept, collapsed_count).
     """
-    clusters = []  # list of {"tokens": set, "members": [items]}
+    clusters = []  # list of {"tokens": set, "title": str, "ticker": str, "members": [items]}
     for it in items:
-        tok = story_tokens(it.get("title", ""))
+        raw_title = it.get("title", "") or ""
+        tok = story_tokens(raw_title)
         it["_story_tokens"] = tok
         placed = False
         if tok:
@@ -2776,21 +2973,31 @@ def dedupe_same_story(items):
                 # two tickers is a relevance problem, not a duplicate one.
                 if cl["ticker"] != it.get("ticker"):
                     continue
+                if _conflicting_symbols(raw_title, cl["title"]):
+                    continue
+                if (_opposite_polarity(tok, cl["tokens"])
+                        or _conflicting_actors(tok, cl["tokens"])):
+                    continue
                 if _same_story(tok, cl["tokens"]):
                     cl["members"].append(it)
                     placed = True
                     break
         if not placed:
-            clusters.append({"tokens": tok, "ticker": it.get("ticker"),
-                             "members": [it]})
+            clusters.append({"tokens": tok, "title": raw_title,
+                             "ticker": it.get("ticker"), "members": [it]})
     kept, collapsed = [], 0
     for cl in clusters:
         primary = min(cl["members"], key=_story_rank)
         kept.append(primary)
+        sup_sids = list(primary.get("_superseded_staging_ids") or [])
         for it in cl["members"]:
             if it is not primary:
                 it["_superseded"] = True
+                if it.get("_staging_id"):
+                    sup_sids.append(it["_staging_id"])
                 collapsed += 1
+        if sup_sids:
+            primary["_superseded_staging_ids"] = sup_sids
     return kept, collapsed
 
 
@@ -2812,6 +3019,7 @@ telecom telecommunications energy media entertainment resources materials
 networks network solutions brands foods food beverages beverage software
 labs laboratories partners trust platforms technologies technology
 wholesale stores retail holdings insurance financial bancorp
+broker brokers brokerage advisors ventures markets exchange wealth asset assets management
 """.split())
 
 def _wordlist(block):
@@ -2831,11 +3039,13 @@ _GENERIC_ALIAS_EXTRA = _wordlist("""
 africa america american asia asian australia britain british canada canadian
 china chinese europe european france french general germany german global hong
 india indian japan japanese korea korean singapore taiwan uk united world
-worldwide bank banking bancorp capital credit credits energy financial fintech
+worldwide bank banking bancorp broker brokers brokerage advisors asset assets
+capital credit credits energy exchange financial fintech
 foods fund gold growth health healthcare home industries industry insurance
-international investment investments media national natural oil power public
-retail securities solar steel storage technology tech telecom digital cloud
-data mobile online platform platforms utilities wholesale chase gamble first
+international investment investments management markets media national natural
+oil power public retail securities solar steel storage technology tech telecom
+digital cloud data mobile online platform platforms utilities ventures wealth
+wholesale chase gamble first
 # Common given names: "Charles Schwab" may derive "Schwab", never "Charles"
 # (King Charles is not a brokerage story).
 charles john james william george henry david michael robert thomas richard
@@ -3224,8 +3434,15 @@ def passes_relevance(item, meta, resolved):
             if caps_ok and any(re.search(r"(?<![a-z0-9\-])" + re.escape(w) + r"(?![a-z0-9\-])", title_l)
                                for w in CORPORATE_CONTEXT_WORDS):
                 return "company"
+    url_hosts = [h for h in (_host_of(item.get("url") or ""),
+                             _host_of(item.get("origin") or "")) if h]
     for domain in resolved["domains"]:
-        if domain and domain in hay:
+        d = (domain or "").strip().lower().removeprefix("www.")
+        if not d:
+            continue
+        if any(h == d or h.endswith("." + d) for h in url_hosts):
+            return "company"
+        if re.search(r"(?<![a-z0-9.\-])" + re.escape(d) + r"(?![a-z0-9.\-])", hay):
             return "company"
     # Not about the company by name. Sector vocabularies are deliberately
     # narrow: broad words like 金融/监管 alone would match almost everything.
@@ -3301,8 +3518,6 @@ def ingest_items(conn, all_new, source, items, ticker, since_dt, max_age_hours,
         if title_key and title_key in stored_titles:
             bump("same_title")
             continue
-        if title_key:
-            stored_titles.add(title_key)
         item["published_at"] = _normalize_pub(item.get("date", ""))
         if run_start:
             item["first_seen"] = run_start
@@ -3316,23 +3531,33 @@ def ingest_items(conn, all_new, source, items, ticker, since_dt, max_age_hours,
         if is_junk_url(item.get("url", "")) or is_junk_url(item.get("origin", "")):
             bump("junk_host")
             continue
-        # Claim-farming and quote/valuation template pages. These are not news
-        # about the business ("Stockholder Alert: ... LLP Informs Investors of the
-        # Qfin Holdings Class Action", "Lufax (LU) Stock Price, News, Quote &
-        # History"). They were scoring 7 and reaching the digest, so they are
-        # dropped here rather than stored and scored.
-        if is_junk_content(f"{item.get('title', '')} {item.get('title_en', '')}"):
-            bump("junk_content")
-            continue
-        # A headline that names a period which ended months ago is stale even if
-        # the page claims today's date (the Q4 FY2025 transcript pushed on
-        # 2026-11-10). Checked on the title because the date is what lied.
-        if stale_fiscal_period(item.get("title", "")):
-            bump("stale_period")
-            continue
+        # Official regulatory filings (SEC / HKEX) are primary documents and
+        # must not be dropped by prose junk patterns (e.g. "LLP" in auditor
+        # changes, "03660.HK:" when short name is empty) or stale_fiscal_period
+        # (late/amended annual reports).
+        if source not in ("SEC", "HKEX"):
+            # Claim-farming and quote/valuation template pages. These are not news
+            # about the business ("Stockholder Alert: ... LLP Informs Investors of the
+            # Qfin Holdings Class Action", "Lufax (LU) Stock Price, News, Quote &
+            # History"). They were scoring 7 and reaching the digest, so they are
+            # dropped here rather than stored and scored.
+            if is_junk_content(f"{item.get('title', '')} {item.get('title_en', '')}"):
+                bump("junk_content")
+                continue
+            # A headline that names a period which ended months ago is stale even if
+            # the page claims today's date (the Q4 FY2025 transcript pushed on
+            # 2026-11-10). Checked on the title because the date is what lied.
+            if stale_fiscal_period(item.get("title", "")):
+                bump("stale_period")
+                continue
         if not is_new(conn, ticker, item["source"], item["id"], item["title"]):
             bump("already_seen")
             continue
+        # Record the normalized title ONLY after all rejection gates pass, so a
+        # dropped spam copy cannot poison a legitimate outlet's copy later in
+        # the same batch.
+        if title_key:
+            stored_titles.add(title_key)
         # STAGED, not stored: the item waits here until the AI has grouped the
         # run's items into events, then only the canonical one is promoted into
         # `news` (see promote_run). `seen` is still marked now, so a re-fetch in
@@ -3446,40 +3671,51 @@ def build_zh_terms(meta):
 
 def build_en_terms(meta):
     """
-    Non-Chinese search terms from a company profile: name_en, the short forms a
-    headline uses (Toyota Motor -> Toyota), explicit aliases_en,
-    subsidiaries_other (e.g. Fenqile, Fenqile Indonesia) and Latin keywords.
+    Non-Chinese search terms from a company profile: short headline forms
+    (Toyota Motor -> Toyota), explicit aliases_en (including ALL-CAPS brands
+    like LVMH, TSMC, HSBC), name_en, subsidiaries_other and usable keywords.
     Used for Tavily and Google News EN, so company news is found even when it
     never mentions the ticker symbol or the Chinese name.
     """
     terms = []
+    seen_low = set()
 
-    def add(value, derived=False):
+    def add(value, derived=False, explicit_alias=False):
         v = str(value or "").strip()
-        if not v or v in terms or is_chinese(v):
+        if not v or is_chinese(v):
             return
-        # Skip bare tickers/market symbols ("YB.US", "LX") - common English
-        # words return noise, the ticker is already searched by the Google News
-        # EN query itself.
+        low = v.lower()
+        if low in seen_low:
+            return
+        # Skip exchange-suffixed or numeric symbols ("YB.US", "06623.HK") and
+        # 1-2 char ticker codes ("LX", "V"). Keep 3+ letter ALL-CAPS brand
+        # acronyms ("LVMH", "TSMC", "HSBC") when explicitly aliased or derived.
         if re.fullmatch(r"[A-Z0-9.\-]{1,8}", v):
-            return
-        # A DERIVED short form must survive the same guard as the relevance
-        # matcher, or a generic token ("Fintech", "General") becomes a search.
+            is_brand_acronym = bool(re.fullmatch(r"[A-Z]{3,6}", v)) and (explicit_alias or derived)
+            if not is_brand_acronym:
+                return
+        # Derived short forms and discovery keywords must pass the same guard
+        # as the relevance matcher so generic words ("Fintech", "General") do
+        # not become search queries.
         if derived and not _alias_is_usable(v):
             return
+        seen_low.add(low)
         terms.append(v)
 
     if meta:
-        add(meta.get("name_en"))
-        # The headline form first: an official name is often not what the press
-        # writes, and the query budget is small.
-        for v in _latin_name_variants(meta.get("name_en") or ""):
-            add(v, derived=True)
+        # Short headline forms + explicit aliases first so the small query
+        # budget searches what press headlines actually write before full legal
+        # names.
         for v in (meta.get("aliases_en") or []):
+            add(v, explicit_alias=True)
+        variants = list(_latin_name_variants(meta.get("name_en") or ""))
+        for v in reversed(variants):
+            add(v, derived=True)
+        add(meta.get("name_en"))
+        for v in (meta.get("subsidiaries_other") or []):
             add(v)
-        for key in ("subsidiaries_other", "keywords"):
-            for v in (meta.get(key) or []):
-                add(v)
+        for v in (meta.get("keywords") or []):
+            add(v, derived=True)
     return terms[:6]
 
 
@@ -3555,9 +3791,9 @@ def _formal_symbol_form(ticker, title_l):
     t = re.escape(ticker)
     patterns = (
         r"[\(\[]\s*" + t + r"\s*[\)\]]",                 # (OPEN) / [KEY]
-        r"(?:nasdaq|nyse|amex|otc|hkex|sehk|lse|tsx)\s*[:\-]\s*" + t,
+        r"(?:nasdaq|nyse|amex|otc|hkex|sehk|lse|tsx)\s*[:\-]\s*" + t + r"(?![a-z0-9])",
         r"\$" + t + r"(?![a-z0-9])",                     # $OPEN
-        r"(?<![a-z0-9])" + t + r"\s*[-–—]\s*\S",         # "OPEN - Q3 results"
+        r"(?<![a-z0-9])" + t + r"\s+[-–—]\s+\S",         # "OPEN - Q3 results"
         r"(?<![a-z0-9])" + t + r"\s+(?:stock|shares?|ads|adr|equity|ticker|"
         r"holdings?|inc|corp|ltd|plc)\b",
     )
@@ -3680,15 +3916,43 @@ def seed_lookup_from_config(config, lookup):
     configured = {str(t).strip().upper()
                   for t in (config.get("tickers") or []) if str(t).strip()}
     meta_map = config.get("ticker_meta", {}) or {}
+    list_keys = ("aliases_zh", "aliases_en", "subsidiaries_zh",
+                 "subsidiaries_other", "keywords")
     changed = False
     for ticker, meta in meta_map.items():
         if str(ticker).strip().upper() not in configured:
             continue
+        meta = meta or {}
+        authoritative = bool(meta.get("authoritative"))
         entry = lookup.setdefault(ticker, {})
-        for k, v in (meta or {}).items():
-            # Only mark changed when a value actually differs, so we don't
-            # rewrite the lookup file on every single run.
-            if v not in (None, "", [], {}) and entry.get(k) != v:
+        for k, v in meta.items():
+            if k == "authoritative":
+                continue
+            if k in list_keys and isinstance(v, list):
+                if authoritative:
+                    cleaned = list(dict.fromkeys(str(x).strip() for x in v if str(x).strip()))
+                    if entry.get(k) != cleaned:
+                        entry[k] = cleaned
+                        changed = True
+                elif v:
+                    old = [str(x).strip() for x in (entry.get(k) or []) if str(x).strip()]
+                    merged = list(dict.fromkeys(
+                        [str(x).strip() for x in v if str(x).strip()] + old))
+                    if entry.get(k) != merged:
+                        entry[k] = merged
+                        changed = True
+            elif k == "subsidiary_websites" and isinstance(v, dict):
+                if authoritative:
+                    if entry.get(k) != v:
+                        entry[k] = dict(v)
+                        changed = True
+                elif v:
+                    merged_sw = dict(entry.get(k) or {})
+                    merged_sw.update({str(sk): str(sv) for sk, sv in v.items() if sk and sv})
+                    if entry.get(k) != merged_sw:
+                        entry[k] = merged_sw
+                        changed = True
+            elif v not in (None, "", [], {}) and entry.get(k) != v:
                 entry[k] = v
                 changed = True
         if "last_updated" not in entry:
@@ -3711,6 +3975,16 @@ def _parse_json_object(content):
         return None
 
 
+def _as_str_list(val):
+    """Normalize a list-or-string JSON field into a list of stripped non-empty strings."""
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple, set)):
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+    return []
+
+
 def _merge_lookup_entry(existing, parsed):
     """Merge AI-extracted discovery data into an existing lookup entry."""
     merged = dict(existing or {})
@@ -3720,8 +3994,8 @@ def _merge_lookup_entry(existing, parsed):
             merged[k] = v
     for k in ("aliases_zh", "aliases_en", "subsidiaries_zh",
               "subsidiaries_other", "keywords"):
-        vals = [str(x).strip() for x in (parsed or {}).get(k) or [] if str(x).strip()]
-        old = [str(x).strip() for x in (merged.get(k) or [])]
+        vals = _as_str_list((parsed or {}).get(k))
+        old = _as_str_list(merged.get(k))
         merged[k] = list(dict.fromkeys(old + vals))[:12]
     sw = (parsed or {}).get("subsidiary_websites")
     if isinstance(sw, dict):
@@ -3741,13 +4015,13 @@ def build_site_domains(meta):
     for key in ("website", "news_url"):
         v = str((meta or {}).get(key) or "").strip()
         if v:
-            d = re.sub(r"^https?://(www\.)?", "", v).strip("/").split("/")[0]
+            d = _host_of(v)
             if d and d not in domains:
                 domains.append(d)
     for v in ((meta or {}).get("subsidiary_websites") or {}).values():
         v = str(v or "").strip()
         if v:
-            d = re.sub(r"^https?://(www\.)?", "", v).strip("/").split("/")[0]
+            d = _host_of(v)
             if d and d not in domains:
                 domains.append(d)
     return domains[:3]
@@ -3912,13 +4186,25 @@ def prune_cross_ticker_keywords(lookup, max_tickers=1, active=None):
     Deterministic and cheap, so it runs on every discovery.
     """
     def owned_by(ticker, entry, name):
-        low = name.lower()
+        low = name.lower().strip()
+        if len(low) < 2:
+            return False
         if re.search(r"(?<![a-z0-9])" + re.escape(ticker.lower()) + r"(?![a-z0-9])", low):
             return True
+        is_latin = bool(re.fullmatch(r"[a-z0-9 .&'-]+", low))
         for key in ("name_zh", "name_en"):
             base = str(entry.get(key) or "").strip().lower()
-            if len(base) >= 2 and (base in low or low in base):
-                return True
+            if len(base) < 2:
+                continue
+            if is_latin:
+                if len(low) < 3 or low in GENERIC_NAME_WORDS:
+                    continue
+                if (re.search(r"(?<![a-z0-9])" + re.escape(base) + r"(?![a-z0-9])", low)
+                        or re.search(r"(?<![a-z0-9])" + re.escape(low) + r"(?![a-z0-9])", base)):
+                    return True
+            else:
+                if base in low or low in base:
+                    return True
         return False
 
     active_set = {str(t).strip().upper() for t in active} if active else None
@@ -3927,26 +4213,26 @@ def prune_cross_ticker_keywords(lookup, max_tickers=1, active=None):
         if active_set is not None and str(ticker).strip().upper() not in active_set:
             continue
         for k in ("keywords", "subsidiaries_zh", "subsidiaries_other"):
-            for name in (entry.get(k) or []):
-                name = str(name or "").strip()
-                if not name:
-                    continue
+            for name in _as_str_list(entry.get(k)):
                 key = name.lower()
-                rec = owners.setdefault(key, {"name": name, "where": []})
+                rec = owners.setdefault(key, {"name": name, "where": [], "owners": []})
                 rec["where"].append((ticker, k))
-                if owned_by(ticker, entry, name):
-                    rec.setdefault("owner", ticker)
+                if owned_by(ticker, entry, name) and ticker not in rec["owners"]:
+                    rec["owners"].append(ticker)
     resolved = 0
     for key, info in owners.items():
         tickers = {t for t, _ in info["where"]}
         if len(tickers) <= max_tickers:
             continue
-        keep = info.get("owner")          # None -> drop it everywhere
+        # Only assign ownership when a SINGLE ticker has evidence; if multiple
+        # tickers match (ambiguous) or none do, drop everywhere rather than
+        # awarding by dict iteration order.
+        keep = info["owners"][0] if len(info["owners"]) == 1 else None
         for ticker, field in info["where"]:
             if ticker == keep:
                 continue
             entry = lookup.get(ticker) or {}
-            entry[field] = [x for x in (entry.get(field) or [])
+            entry[field] = [x for x in _as_str_list(entry.get(field))
                             if str(x).strip().lower() != key]
         resolved += 1
     return resolved
@@ -3998,11 +4284,11 @@ def discover_brands(ticker, name_hint, name_en, snippets, config, secrets):
         return []
     names = []
     for key in ("brands_zh", "brands_other"):
-        for v in (parsed.get(key) or []):
-            v = str(v or "").strip()
-            if v and v not in names:
+        for v in _as_str_list(parsed.get(key)):
+            if v not in names:
                 names.append(v)
-    return brand_like_names(names)
+    grounded = _grounded_names(names, snippets)
+    return brand_like_names(grounded)
 
 
 def discover_identity_from_headlines(ticker, snippets, config, secrets):
@@ -4224,7 +4510,7 @@ def discover_company(ticker, config, secrets, existing=None, persist=True):
             # Anti-hallucination: keep only names the snippets actually support.
             for k in ("aliases_zh", "aliases_en", "subsidiaries_zh",
                       "subsidiaries_other", "keywords"):
-                before = [str(x) for x in (parsed.get(k) or [])]
+                before = _as_str_list(parsed.get(k))
                 if not before:
                     continue
                 grounded = _grounded_names(before, snippets, existing.get(k))
@@ -4305,10 +4591,12 @@ def discover_company(ticker, config, secrets, existing=None, persist=True):
     # Chinese-source coverage for 30 days.
     if not entry.get("name_zh") and not (entry.get("subsidiaries_zh") or entry.get("subsidiaries_other")):
         refresh_days = _cfg_int(config, "lookup_refresh_days", LOOKUP_REFRESH_DAYS)
-        retry_on = datetime.now(EASTERN) - timedelta(days=max(1, refresh_days - 7))
-        entry["last_updated"] = retry_on.strftime("%Y-%m-%d")
+        now_et = datetime.now(EASTERN)
+        backdated = now_et - timedelta(days=max(1, refresh_days - 7))
+        next_try = backdated + timedelta(days=refresh_days)
+        entry["last_updated"] = backdated.strftime("%Y-%m-%d")
         print(f"  [discovery] {ticker}: nothing usable found - will retry lookup "
-              f"on {retry_on.strftime('%Y-%m-%d')}.")
+              f"on {next_try.strftime('%Y-%m-%d')}.")
 
     # New-subsidiary-discovered alert: when discovery found names the lookup
     # did not have, tell the user on Telegram - this is the "wait, they own
@@ -4436,7 +4724,7 @@ def ensure_company_meta(ticker, config, secrets, force=False, persist=True,
     # panel shows the EFFECTIVE list, so what the user leaves in the box is the
     # whole truth and removing a wrong auto-discovered alias actually removes
     # it. Without this the editor could only ever add.
-    cfg_meta = config.get("ticker_meta", {}).get(ticker, {}) or {}
+    cfg_meta = (config.get("ticker_meta") or {}).get(ticker) or {}
     merged = dict(entry or {})
     list_keys = ("aliases_zh", "aliases_en", "subsidiaries_zh",
                  "subsidiaries_other", "keywords")
@@ -4555,12 +4843,13 @@ def fetch_sec_exhibit_text(filing_url, max_chars=3000, timeout=20):
         low = n.lower()
         return low.endswith((".htm", ".html", ".txt"))
 
-    # Prefer the press-release exhibit, then any document that is not the index
-    # or a rendered cover page.
+    # Prefer the press-release exhibit, then any HTML document that is not the
+    # index, XBRL R-file, or raw full-submission accession .txt (which starts
+    # with any 10-digit CIK like 0001193125-26-123456.txt and contains SGML headers).
     picks = [n for n in names if _usable(n) and re.search(r"ex[-_]?99", n, re.I)]
     if not picks:
-        picks = [n for n in names if _usable(n)
-                 and not re.search(r"(^|[-_])(index|R\d+|0000\d*)", n, re.I)]
+        picks = [n for n in names if n.lower().endswith((".htm", ".html"))
+                 and not re.search(r"(?:^|[-_])(?:index|r\d+)|^\d{10}-\d{2}-\d{6}", n, re.I)]
     for name in picks[:2]:
         try:
             doc = requests.get(f"{base}/{name}",
@@ -4678,7 +4967,8 @@ def _fetch_sec_filings_json(ticker, since_dt, conn=None):
             except Exception as exc:
                 print(f"  [warn] SEC {ticker} {form} enrichment failed: {exc}",
                       file=sys.stderr)
-        date_et = pub_dt.astimezone(EASTERN).strftime("%Y-%m-%d %H:%M:%S") if pub_dt else filed
+        date_et = (pub_dt.astimezone(EASTERN).strftime("%Y-%m-%d %H:%M:%S")
+                   if (pub_dt and acc_dt) else filed)
         items.append({
             "source": "SEC",
             "ticker": ticker,
@@ -4718,11 +5008,11 @@ def fetch_sec_filings(ticker, since_dt, conn=None):
         set_identity(SEC_IDENTITY)
         company = Company(ticker)
         filings = company.get_filings(form=SEC_FORMS)
-        since_str = since_dt.strftime("%Y-%m-%d")
+        since_str = since_dt.strftime("%Y-%m-%d") if since_dt is not None else ""
         cik = str(getattr(company, "cik", "") or "").strip()
         for f in filings:
             filed = str(getattr(f, "filing_date", "") or "")
-            if filed and filed < since_str:
+            if filed and since_str and filed < since_str:
                 continue
             form = getattr(f, "form", "") or ""
             company_name = getattr(f, "company", "") or ticker
@@ -4813,7 +5103,7 @@ KNOWN_HK_CODES = {
 }
 
 
-def resolve_hkex_stock(hk_code="", ticker="", name_zh=""):
+def resolve_hkex_stock(hk_code="", ticker="", name_zh="", raise_on_error=False):
     """Resolve an HKEX 5-digit code (e.g. '03660') to (stockId, code, name)."""
     code = re.sub(r"\D", "", str(hk_code or ""))
     if not code and ticker:
@@ -4842,7 +5132,7 @@ def resolve_hkex_stock(hk_code="", ticker="", name_zh=""):
         txt = resp.text.strip()
         lpar, rpar = txt.find("("), txt.rfind(")")
         if lpar < 0 or rpar <= lpar:
-            return None
+            raise ValueError("unexpected HKEX prefix.do response format")
         data = json.loads(txt[lpar + 1:rpar])
         infos = data.get("stockInfo") or []
         pick = None
@@ -4851,7 +5141,9 @@ def resolve_hkex_stock(hk_code="", ticker="", name_zh=""):
             if code and c == code:
                 pick = info
                 break
-        if pick is None and infos and (code or len(infos) == 1):
+        # Never fall back to infos[0] when an explicit HK code failed to match:
+        # prefix.do returns unrelated prefix-matching stocks/warrants.
+        if pick is None and not code and len(infos) == 1:
             pick = infos[0]
         if not pick or not pick.get("stockId"):
             _HKEX_STOCKID_CACHE[query] = None
@@ -4862,6 +5154,8 @@ def resolve_hkex_stock(hk_code="", ticker="", name_zh=""):
         return res
     except Exception as exc:
         print(f"  [warn] HKEX stock lookup '{query}' failed: {exc}", file=sys.stderr)
+        if raise_on_error:
+            raise
         return None
 
 
@@ -4871,7 +5165,11 @@ def fetch_hkex_filings(ticker, since_dt=None, hk_code="", name_zh="", limit=20):
     or HK stock. Returns a list of items, [] when not HK-listed, or None on
     network/API failure.
     """
-    resolved = resolve_hkex_stock(hk_code=hk_code, ticker=ticker, name_zh=name_zh)
+    try:
+        resolved = resolve_hkex_stock(hk_code=hk_code, ticker=ticker,
+                                      name_zh=name_zh, raise_on_error=True)
+    except Exception:
+        return None
     if not resolved:
         return []
     stock_id, code, sname = resolved
@@ -4896,7 +5194,10 @@ def fetch_hkex_filings(ticker, since_dt=None, hk_code="", name_zh="", limit=20):
         )
         resp.raise_for_status()
         payload = resp.json() or {}
-        rows = json.loads(payload.get("result") or "[]")
+        # HKEX returns {"result": "null"} when 0 filings match the window.
+        rows = json.loads(payload.get("result") or "[]") or []
+        if not isinstance(rows, list):
+            rows = []
     except Exception as exc:
         print(f"  [error] HKEX {ticker} ({code}): {exc}", file=sys.stderr)
         return None
@@ -5109,7 +5410,7 @@ def fetch_rss(url, ticker, since_dt=None, source="RSS", lang="en"):
                 "lang": "zh" if is_chinese(title) else "en",
                 "snippet": "",
             })
-        if not items and parsed.get("bozo"):
+        if not entries and parsed.get("bozo"):
             # 200 OK but the body was not a parseable feed (HTML error page,
             # captcha, redirect page) -> treat as a failure, don't advance.
             print(f"  [warn] RSS {url}: unparseable feed body (bozo).")
@@ -5250,7 +5551,7 @@ def fetch_eastmoney_search(query, since_dt=None, limit=10, terms=None):
         )
         resp.raise_for_status()
         text = resp.text.strip()
-        m = re.match(r"^[^(]*\((.*)\)\s*$", text, re.DOTALL)
+        m = re.match(r"^[^(]*\((.*)\)\s*;?\s*$", text, re.DOTALL)
         try:
             if m:
                 data = json.loads(m.group(1))
@@ -5263,7 +5564,8 @@ def fetch_eastmoney_search(query, since_dt=None, limit=10, terms=None):
             print(f"  [warn] Eastmoney search '{query}': unparseable body ({exc}).",
                   file=sys.stderr)
             return None
-        arts = data.get("result", {}).get("cmsArticleWebOld", []) or []
+        res_obj = data.get("result") if isinstance(data, dict) else None
+        arts = (res_obj.get("cmsArticleWebOld") if isinstance(res_obj, dict) else None) or []
         items = []
         for a in arts:
             title = strip_tags(a.get("title", ""))
@@ -5320,19 +5622,25 @@ GUBA_NEWS_ACCOUNT_MARKS = ("资讯", "公告", "研报", "新闻")
 
 
 def _guba_article_list(html):
-    """Extract the `var article_list={...}` records from a guba board page."""
+    """Extract the `var article_list={...}` records from a guba board page.
+
+    Returns a list of posts (possibly empty on a quiet board), or None when the
+    expected `var article_list=` JSON blob is absent or unparseable (layout change).
+    """
     at = html.find("var article_list=")
     if at < 0:
-        return []
+        return None
     brace = html.find("{", at)
     if brace < 0:
-        return []
+        return None
     try:
         obj, _end = json.JSONDecoder().raw_decode(html[brace:])
     except Exception:
-        return []
-    posts = obj.get("re") if isinstance(obj, dict) else None
-    return posts or []
+        return None
+    if not isinstance(obj, dict) or "re" not in obj:
+        return None
+    posts = obj.get("re")
+    return posts if isinstance(posts, list) else []
 
 
 def fetch_guba(ticker, since_dt=None, terms=None, limit=80):
@@ -5357,12 +5665,14 @@ def fetch_guba(ticker, since_dt=None, terms=None, limit=80):
         print(f"  [error] Guba '{board}': {exc}", file=sys.stderr)
         return None
     posts = _guba_article_list(resp.text)
-    if not posts:
+    if posts is None:
         # A 200 with no parseable blob is a page change, not "no news": return
         # None so the window is retried instead of being silently skipped.
         print(f"  [warn] Guba '{board}': no article_list in the page "
               f"({len(resp.text)} bytes) - layout changed?", file=sys.stderr)
         return None
+    if not posts:
+        return []
 
     floor = datetime.min.replace(tzinfo=EASTERN)
     match_terms = list(terms or [])
@@ -5442,18 +5752,27 @@ def fetch_baidu_news(query, since_dt=None, limit=10, terms=None):
             r'<h3[^>]*class="[^"]*news-title[^"]*"[^>]*>.*?'
             r'<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL)
         for m in pattern.finditer(resp.text):
-            url, raw_title = m.group(1), strip_tags(m.group(2))
+            url = html.unescape(m.group(1)).strip()
+            raw_title = strip_tags(m.group(2))
             if not raw_title:
                 continue
             if terms and not any(_term_in_text(t, raw_title) for t in terms):
                 continue
+            # Extract date from card snippet (e.g. 2026年10月30日 / YYYY-MM-DD) or URL.
+            tail = resp.text[m.end():m.end() + 600]
+            date_str = ""
+            dm = re.search(r"(20\d{2})[-年/.](\d{1,2})[-月/.](\d{1,2})", tail)
+            if dm:
+                date_str = f"{dm.group(1)}-{int(dm.group(2)):02d}-{int(dm.group(3)):02d}"
+            if not date_str:
+                date_str = _date_from_url(url)
             items.append({
                 "source": "Baidu",
                 "ticker": "",
                 "id": url or raw_title,
                 "title": raw_title,
                 "url": url,
-                "date": "",
+                "date": date_str,
                 "lang": "zh" if is_chinese(raw_title) else "en",
                 "snippet": "",
             })
@@ -5578,7 +5897,7 @@ def _host_of(url):
         host = urllib.parse.urlparse(text).hostname or ""
     except ValueError:
         host = ""
-    if not host:
+    if not host and "://" not in text:
         authority = re.split(r"[/?#]", text, 1)[0]
         authority = authority.rsplit("@", 1)[-1]          # drop user:pass@
         if authority.startswith("["):                      # IPv6 literal
@@ -5914,9 +6233,9 @@ def is_sector_regulation(text):
     """
     if not text:
         return False
-    if not any(re.search(p, text) for p in SECTOR_REGULATORY_PATTERNS):
+    if not any(re.search(p, text, re.IGNORECASE) for p in SECTOR_REGULATORY_PATTERNS):
         return False
-    return any(re.search(p, text) for p in SECTOR_ACTION_PATTERNS)
+    return any(re.search(p, text, re.IGNORECASE) for p in SECTOR_ACTION_PATTERNS)
 
 
 def macro_tag(text):
@@ -6013,8 +6332,9 @@ def fetch_exa(query, secrets, config, since_dt=None, limit=6, with_text=False,
                 junk += 1
                 continue
             if enforce_delta:
-                pub_dt = _parse_pub(r.get("publishedDate") or "")
-                if pub_dt is None or pub_dt < since_dt:
+                raw_pub = r.get("publishedDate") or ""
+                pub_dt = _parse_pub(raw_pub)
+                if pub_dt is None or _pub_before_since(raw_pub, pub_dt, since_dt):
                     dropped += 1
                     continue
             items.append({
@@ -6178,11 +6498,11 @@ def _date_from_url(url):
 _PAGE_DATE_BUDGET = 12
 _PAGE_DATE_USED = 0
 _PAGE_DATE_PATTERNS = (
-    r'"datePublished"\s*:\s*"(20\d{2}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})',
-    r'"publish[_-]?time"\s*:\s*"(20\d{2}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})',
-    r'property=["\']article:published_time["\']\s+content=["\'](20\d{2}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})',
-    r'(20\d{2}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})',
-    r'(20\d{2})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}:\d{2})',
+    r'"datePublished"\s*:\s*"(20\d{2}-\d{2}-\d{2})[T ](\d{1,2}:\d{2}(?::\d{2})?)(Z|[+-]\d{2}:?\d{2})?"',
+    r'"publish[_-]?time"\s*:\s*"(20\d{2}-\d{2}-\d{2})[T ](\d{1,2}:\d{2}(?::\d{2})?)(Z|[+-]\d{2}:?\d{2})?"',
+    r'property=["\']article:published_time["\']\s+content=["\'](20\d{2}-\d{2}-\d{2})[T ](\d{1,2}:\d{2}(?::\d{2})?)(Z|[+-]\d{2}:?\d{2})?["\']',
+    r'(20\d{2}-\d{2}-\d{2})\s+(\d{1,2}:\d{2}(?::\d{2})?)',
+    r'(20\d{2})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}:\d{2}(?::\d{2})?)',
 )
 
 
@@ -6214,18 +6534,35 @@ def _date_from_page(url, timeout=8):
     except Exception:
         return ""
     for pat in _PAGE_DATE_PATTERNS:
-        m = re.search(pat, html)
-        if not m:
-            continue
-        g = m.groups()
-        if pat.startswith("(20") and len(g) >= 4:      # 2026年10月30日 09:46
-            year, mon, day, hm = g[0], g[1], g[2], g[3]
-            stamp = f"{year}-{int(mon):02d}-{int(day):02d} {hm}"
-        elif len(g) >= 2:
-            stamp = f"{g[0]} {g[1]}"
-        else:
-            stamp = g[0]
-        return _zh_date_to_et(stamp)
+        for m in re.finditer(pat, html):
+            g = m.groups()
+            tz = ""
+            if pat.startswith("(20") and len(g) >= 4:      # 2026年10月30日 9:46
+                year, mon, day, hm = g[0], g[1], g[2], g[3]
+                tparts = hm.split(":")
+                hh = f"{int(tparts[0]):02d}"
+                mm = tparts[1]
+                ss = tparts[2] if len(tparts) >= 3 else "00"
+                stamp = f"{year}-{int(mon):02d}-{int(day):02d} {hh}:{mm}:{ss}"
+            elif len(g) >= 2:
+                tparts = g[1].split(":")
+                hh = f"{int(tparts[0]):02d}"
+                mm = tparts[1]
+                ss = tparts[2] if len(tparts) >= 3 else "00"
+                tz = (g[2] or "") if len(g) >= 3 else ""
+                if tz and re.fullmatch(r"[+-]\d{4}", tz):
+                    tz = tz[:3] + ":" + tz[3:]
+                stamp = f"{g[0]}T{hh}:{mm}:{ss}{tz}" if tz else f"{g[0]} {hh}:{mm}:{ss}"
+            else:
+                stamp = g[0]
+            if tz:
+                dt = _parse_pub(stamp)
+                if dt is not None:
+                    return dt.astimezone(EASTERN).strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                et = _zh_date_to_et(stamp)
+                if et and _parse_pub(et) is not None:
+                    return et
     return ""
 
 
@@ -6370,6 +6707,10 @@ def fetch_deepseek_search(query, secrets, config, since_dt=None, limit=10,
         print(f"  [error] DeepSeek Search '{query[:44]}': {exc}", file=sys.stderr)
         return None
 
+    if not isinstance(data, dict):
+        print(f"  [error] DeepSeek Search '{query[:44]}': unexpected JSON type {type(data).__name__}",
+              file=sys.stderr)
+        return None
     results = data.get("results") or []
     # Bill only when the API returned a non-empty result list.
     usage["attempts"] = usage.get("attempts", 0) + 1
@@ -6655,13 +6996,14 @@ def _is_retryable(resp):
     return resp.status_code in (429,) or resp.status_code >= 500
 
 
-def _chat(base, model, key, system, user, timeout=60):
+def _chat(base, model, key, system, user, timeout=60, allow_ai=False):
     """One chat completion call with retry for transient failures."""
     # --no-write (and therefore --dry-run) must not SPEND either. Tavily and EXA
     # already refuse, but the AI call did not, so the "free" test command was the
     # most expensive thing in the system - while GUIDE-NEWS.md promised it makes
-    # no paid calls. Returning None puts the caller on its fail-closed path.
-    if NO_WRITE:
+    # no paid calls. Returning None puts the caller on its fail-closed path,
+    # unless a read-only AI preview mode (--dry-run --regroup-events) opts in.
+    if NO_WRITE and not allow_ai:
         print("  [ai] --no-write/--dry-run: skipping the AI call (no tokens used).")
         return None
     url = base.rstrip("/") + "/chat/completions"
@@ -6692,7 +7034,7 @@ def _chat(base, model, key, system, user, timeout=60):
         except Exception as exc:
             last_exc = exc
             if isinstance(exc, requests.exceptions.HTTPError) and resp is not None \
-                    and resp.status_code in (400, 401, 403, 404, 422):
+                    and resp.status_code in (400, 401, 402, 403, 404, 422):
                 break
         if attempt < AI_RETRIES:
             print(f"  [warn] AI call attempt {attempt + 1} failed ({last_exc}); "
@@ -6707,14 +7049,32 @@ def _parse_json_array(content):
     """Best-effort extraction of a JSON array from an AI response."""
     if not content:
         return None
-    m = re.search(r"\[.*\]", content, re.DOTALL)
-    if not m:
-        return None
-    try:
-        parsed = json.loads(m.group(0))
-        return parsed if isinstance(parsed, list) else None
-    except Exception:
-        return None
+    text = str(content)
+    decoder = json.JSONDecoder()
+    # Prefer fenced ```json ... ``` blocks first when present.
+    candidates = [m.group(1) for m in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", text, re.I)]
+    candidates.append(text)
+    best = None
+    for blob in candidates:
+        idx = 0
+        while True:
+            pos = blob.find("[", idx)
+            if pos == -1:
+                break
+            try:
+                parsed, _ = decoder.raw_decode(blob, pos)
+                if isinstance(parsed, list):
+                    # Prefer a non-empty list of dicts if multiple bracketed lists appear.
+                    if parsed and all(isinstance(x, dict) for x in parsed):
+                        return parsed
+                    if best is None or len(parsed) > len(best):
+                        best = parsed
+            except Exception:
+                pass
+            idx = pos + 1
+        if best is not None:
+            return best
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -6988,36 +7348,44 @@ def ai_analyze(items, config, secrets, meta_map, conn=None, run_start=None,
         # AND wrote them into the repeat/event ledger, hiding the better coverage
         # that followed. Unscored now means un-pushable: nothing is sent, the
         # rows are still stored for browsing, and the next run retries.
+        def _parse_bool(val, default):
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, (int, float)):
+                return bool(val)
+            if isinstance(val, str):
+                low = val.strip().lower()
+                if low in ("true", "yes", "1"):
+                    return True
+                if low in ("false", "no", "0", "null", "none", ""):
+                    return False
+            return default
+
         ai_failed = not by_num
         if ai_failed:
             print(f"  [warn] AI analysis {ticker}: no usable response - storing "
                   f"{len(ticker_items)} item(s) WITHOUT pushing them.",
                   file=sys.stderr)
-        kept_nums = set()
+        raw_dup = {}
+        by_idx = {}
         for i, it in enumerate(ticker_items, 1):
-            obj = by_num.get(i, {})
+            raw_obj = by_num.get(i)
+            missing = ai_failed or not isinstance(raw_obj, dict)
+            obj = raw_obj if isinstance(raw_obj, dict) else {}
             dup_of = obj.get("duplicate_of")
             try:
                 dup_num = int(dup_of) if dup_of not in (None, "", "null") else None
             except Exception:
                 dup_num = None
-            it["is_dup"] = dup_num is not None and dup_num in kept_nums
-            # Kept so promote_run can attach this copy to its canonical item and
-            # store ONE row per event instead of one per outlet.
+            raw_dup[i] = dup_num
+            by_idx[i] = it
             it["_number"] = i
             it["_dup_of"] = dup_num
+            it["is_dup"] = False
             # Both macro/global AND ticker modes now ask the model a direct
             # relevance question. None means "the model was not asked or
             # answered nothing".
-            rel = obj.get("relevant")
-            if isinstance(rel, bool):
-                it["relevant"] = rel
-            elif isinstance(rel, str) and rel.strip().lower() in ("true", "false"):
-                it["relevant"] = rel.strip().lower() == "true"
-            else:
-                it["relevant"] = None
-            if not it["is_dup"] and it["relevant"] is not False:
-                kept_nums.add(i)
+            it["relevant"] = _parse_bool(obj.get("relevant"), None)
             it["title_en"] = str(obj.get("title_en") or it.get("title") or "").strip()
             it["summary"] = str(obj.get("summary") or "").strip()
             it["category"] = str(obj.get("category") or "other").strip()
@@ -7026,8 +7394,8 @@ def ai_analyze(items, config, secrets, meta_map, conn=None, run_start=None,
             except Exception:
                 it["importance"] = 5
             it["sentiment"] = str(obj.get("sentiment") or "neutral").strip()
-            if ai_failed:
-                # No usable AI response: unscored means UN-PUSHABLE (see above).
+            if missing:
+                # No usable AI response for this item: unscored means UN-PUSHABLE.
                 it["importance"] = 1
                 it["push"] = False
                 it["_ai_unavailable"] = True
@@ -7037,11 +7405,42 @@ def ai_analyze(items, config, secrets, meta_map, conn=None, run_start=None,
                 it["push"] = False
                 it["reason"] = str(obj.get("reason") or "Not about this company").strip()
             else:
-                it["push"] = bool(obj.get("push", True))
+                it["push"] = _parse_bool(obj.get("push"), True)
                 it["reason"] = str(obj.get("reason") or "").strip()
             it["impact"] = "" if it["relevant"] is False else str(obj.get("impact") or "").strip()
-            it["is_known"] = bool(obj.get("known_event", False))
+            it["is_known"] = False if missing else _parse_bool(obj.get("known_event"), False)
             enriched.append(it)
+        # Second pass: resolve duplicate_of pointers (supports forward references
+        # like #1 -> #3 when #3 is the Chinese original, and transitive chains
+        # #3 -> #2 -> #1, while breaking any cycles safely).
+        valid_targets = {i for i, it in by_idx.items()
+                         if not it.get("_ai_unavailable") and it.get("relevant") is not False}
+        for i, it in by_idx.items():
+            if i not in valid_targets:
+                it["_dup_of"] = None
+                continue
+            target = raw_dup.get(i)
+            if target is None or target == i or target not in valid_targets:
+                it["_dup_of"] = None
+                continue
+            cur = target
+            visited = {i}
+            while cur is not None:
+                if cur in visited:
+                    # Cycle: elect the lowest item number in the cycle as canonical.
+                    cur = min(visited)
+                    break
+                visited.add(cur)
+                nxt = raw_dup.get(cur)
+                if nxt is None or nxt == cur or nxt not in valid_targets:
+                    break
+                cur = nxt
+            if cur is not None and cur != i and cur in valid_targets:
+                it["is_dup"] = True
+                it["_dup_of"] = cur
+            else:
+                it["is_dup"] = False
+                it["_dup_of"] = None
         n_dups = sum(1 for it in ticker_items if it.get("is_dup"))
         n_known = sum(1 for it in ticker_items if it.get("is_known"))
         n_irrel = sum(1 for it in ticker_items if it.get("relevant") is False)
@@ -7224,6 +7623,13 @@ CHINA_ANCHOR_PATTERNS = [
     # story (人民币), while "匈牙利央行降息25个基点" has none of these and stays
     # out of the China section.
     r"人民币", r"A股", r"沪深", r"上证", r"深证", r"创业板", r"科创板",
+    # Unambiguous China policy / regulatory / trade-friction anchors so China
+    # policy headlines mentioning the US or another country stay in China macro
+    # (bare 财政部 is deliberately excluded so 美国财政部 remains foreign-only).
+    r"金融监管总局", r"银保监会", r"国家发改委", r"国常会", r"政治局",
+    r"中国财政部", r"中国证监会", r"中国证券监督管理委员会",
+    r"助贷", r"消费金融", r"实体清单", r"出口管制", r"反制关税",
+    r"中国.{0,12}(?:关税|制裁|科技企业|半导体|芯片)",
 ]
 
 
@@ -7253,12 +7659,24 @@ def _foreign_subject_only(text):
     return not any(re.search(p, text) for p in CHINA_ANCHOR_PATTERNS)
 
 
+def _macro_extra_hits(text, extra):
+    """Match user-configured macro_keywords safely as literals (case-insensitive)."""
+    hits = []
+    for raw in (extra or []):
+        kw = str(raw or "").strip()
+        if kw and re.search(re.escape(kw), text, re.IGNORECASE):
+            hits.append(kw)
+    return hits
+
+
 def macro_score(text, extra=None):
     """(number of distinct China-macro patterns matched, pattern list)."""
     if not text:
         return 0, []
-    pats = MACRO_KEYWORDS + [str(p) for p in (extra or []) if str(p).strip()]
-    hits = [p for p in pats if re.search(p, text)]
+    hits = [p for p in MACRO_KEYWORDS if re.search(p, text)]
+    for kw in _macro_extra_hits(text, extra):
+        if kw not in hits:
+            hits.append(kw)
     return len(hits), hits
 
 
@@ -7283,14 +7701,13 @@ def is_macro(text, extra=None):
     # "中国央行下调LPR 应对美联储加息" is a China story.
     if _foreign_subject_only(text):
         return False
-    hits, matched = macro_score(text, extra)
+    hits, _matched = macro_score(text, extra)
     if hits >= 2:
         return True
     if any(re.search(p, text) for p in STRONG_MACRO_PATTERNS):
         return True
-    for p in matched:
-        if any(re.search(p, str(x)) for x in (extra or [])):
-            return True
+    if _macro_extra_hits(text, extra):
+        return True
     return False
 
 
@@ -7341,7 +7758,8 @@ def news_tier(text, extra=None):
          -> 'global';
       3. a strong China-policy anchor -> 'macro';
       4. a China monetary anchor (央行/降息/LPR/逆回购...) -> 'macro';
-      5. otherwise anything matching the global vocabulary -> 'global'.
+      5. China sector/peer regulation (is_sector_regulation) -> 'macro';
+      6. otherwise anything matching the global vocabulary -> 'global'.
 
     'extra' are the user's own macro_keywords (config), so a custom watchword
     routes exactly like the built-in ones.
@@ -7356,6 +7774,8 @@ def news_tier(text, extra=None):
     if any(re.search(p, text) for p in STRONG_MACRO_PATTERNS):
         return "macro"
     if is_macro(text, extra):
+        return "macro"
+    if is_sector_regulation(text):
         return "macro"
     if is_global_markets(text):
         return "global"
@@ -7721,7 +8141,11 @@ ROUTINE_MARKET_PATTERNS = [
 _MOVE_RE = re.compile(
     r"[\u4e00-\u9fffA-Za-z0-9.]{2,12}\s*(涨|跌|升|降)\s*[\d.]+\s*%"
     r"|[\u4e00-\u9fff]{2,10}\s*[-+]\s*[\d.]+\s*%")
-INDEX_RE = re.compile(r"指数|index", re.IGNORECASE)
+# Macro data releases ("CPI同比上涨3.2%", "PPI同比下降2.5%", "消费贷利率下降0.3%")
+# are NOT equity tape moves and must not trigger the tape-recap short-circuit.
+_MACRO_DATA_MOVE_RE = re.compile(
+    r"(?:同比|环比|利率)[^\s,，。；;]{0,4}(?:涨|跌|升|降)\s*[\d.]+\s*%")
+INDEX_RE = re.compile(r"(?<!价格)(?<!物价)指数|(?<!price )index", re.IGNORECASE)
 # Words that mark a headline as a session/quote report rather than a story.
 _TAPE_CONTEXT_RE = re.compile(r"盘前|盘后|现报|收报|早盘|尾盘|中概股|premarket|pre-market")
 # A market item that ALSO carries one of these is real macro news and is kept.
@@ -7766,10 +8190,13 @@ def market_noise(text):
     # name-drops. This must be checked before the noteworthy list, because such a
     # recap often carries policy-grade words as context ("...盘前跌3.05%...美国9月
     # CPI高于预期推升加息与融资成本"), and the noteworthy test used to rescue it.
-    moves = len(_MOVE_RE.findall(text))
+    # Strip macro YoY/MoM/rate data phrases first so CPI/PPI/PCE/rate-cut
+    # announcements are not mistaken for stock-tape moves.
+    tape_text = _MACRO_DATA_MOVE_RE.sub(" ", text)
+    moves = len(_MOVE_RE.findall(tape_text))
     if moves >= 2:
         return True
-    if moves >= 1 and (_TAPE_CONTEXT_RE.search(text) or INDEX_RE.search(text)):
+    if moves >= 1 and (_TAPE_CONTEXT_RE.search(tape_text) or INDEX_RE.search(tape_text)):
         return True
     if not ROUTINE_MARKET_RE.search(text):
         return False
@@ -7885,9 +8312,13 @@ def translate_stored_news(conn, config, secrets, limit=200, pushed_only=False,
     if ticker:
         where.append("ticker = ?")
         params.append(ticker.upper())
-    rows = conn.execute(
+    # Filter to Chinese titles BEFORE applying `limit`: English rows always
+    # satisfy `title_en = title_raw` and otherwise burn paid LLM calls every run
+    # while starving older untranslated Chinese rows.
+    raw_rows = conn.execute(
         "SELECT id, title_raw FROM news WHERE " + " AND ".join(where) +
-        " ORDER BY pushed DESC, id DESC LIMIT ?", params + [limit]).fetchall()
+        " ORDER BY pushed DESC, id DESC", params).fetchall()
+    rows = [r for r in raw_rows if is_chinese(r[1])][:limit]
     if not rows:
         return 0, 0
     if dry_run:
@@ -8022,7 +8453,10 @@ def adhoc_collect(ticker, meta, config, secrets, days=ADHOC_DEFAULT_DAYS):
     resolved = resolve_relevance(meta)
     items, seen = [], set()
     for it in collected:
-        it.setdefault("ticker", ticker)
+        # Eastmoney, Guba, Tavily and DeepSeekSearch return `"ticker": ""`, so
+        # setdefault() left the key empty and split ai_analyze into a promptless "" batch.
+        if not it.get("ticker"):
+            it["ticker"] = ticker
         # Junk-host filter. The live pipeline is protected by insert_news, but a
         # scan NEVER touches the database, so that safety net never ran here and
         # a content farm linked from Google News went straight into the overview.
@@ -8099,10 +8533,11 @@ def adhoc_analyze(items, ticker, meta, config, secrets):
             "recycled": bool(it.get("is_known")),
         })
     # Most important first (the point of an overview), newest as the tiebreak,
-    # with recycled stories at the bottom.
+    # with recycled stories at the bottom. Two stable passes give exact
+    # (recycled ASC, importance DESC, date DESC).
+    articles.sort(key=lambda a: a.get("date") or "", reverse=True)
     articles.sort(key=lambda a: (1 if a["recycled"] else 0,
-                                 -(a.get("importance") or 0),
-                                 a.get("date") or ""), reverse=False)
+                                 -(a.get("importance") or 0)))
 
     # ---- overall sentiment: one small call over the scored headlines ----
     overall = {}
@@ -8221,14 +8656,11 @@ def analyze_macro(macro_items, config, secrets, conn, run_start, pseudo="MACRO")
     if not macro_items:
         return []
     key = secrets.get("ai_api_key", "")
-    # The AI triage needs the relevance test too - it is the whole point of the
-    # call now (the wiring of relevant=false -> not stored lives in
-    # analyze_macro). Without a key there is no triage, so the strict keyword
-    # gate below stands in for it.
-    extra = relevance_test_prompt(config) + "\n"
-    # The global-markets tier gets its own ⭐ scale: a systemic Fed/macro item
-    # (8-10) versus an ordinary US session recap (2-4), so the cap keeps the
-    # right ones.
+    macro_extra = [str(k) for k in (config.get("macro_keywords") or []) if str(k).strip()]
+    batch_sids = [it.get("_staging_id") for it in macro_items if it.get("_staging_id")]
+    # ai_analyze() already injects relevance_test_prompt(config) for macro/global
+    # modes; only add tier-specific scoring guidance here.
+    extra = ""
     if pseudo == "GLOBAL":
         extra += (
             "IMPORTANCE SCALE (this is the GLOBAL MARKETS tier): 8-10 = a "
@@ -8240,14 +8672,17 @@ def analyze_macro(macro_items, config, secrets, conn, run_start, pseudo="MACRO")
             "set push=false for them - the user does not need a daily index "
             "recap.\n")
     if config.get("macro_translate", True) and key:
-        meta = {pseudo: {"name_zh": "中国宏观", "name_en": "China Macro",
-                         "subsidiaries_zh": [], "subsidiaries_other": []}}
-        if pseudo == "GLOBAL":
-            meta = {pseudo: {"name_zh": "全球宏观", "name_en": "Global Markets",
-                             "subsidiaries_zh": [], "subsidiaries_other": []}}
-        # THE AI IS THE FILTER (extra = relevance test + scoring scale).
+        profile = ({"name_zh": "全球宏观", "name_en": "Global Markets",
+                    "subsidiaries_zh": [], "subsidiaries_other": []}
+                   if pseudo == "GLOBAL" else
+                   {"name_zh": "中国宏观", "name_en": "China Macro",
+                    "subsidiaries_zh": [], "subsidiaries_other": []})
+        meta = {pseudo: profile, "MACRO": profile}
+        # THE AI IS THE FILTER (prompt_mode ensures GLOBAL gets the global-markets
+        # analyst prompt even though rows keep ticker="MACRO").
         analyzed = ai_analyze(macro_items, config, secrets, meta,
-                              conn=conn, run_start=run_start, prompt_extra=extra)
+                              conn=conn, run_start=run_start,
+                              prompt_mode=pseudo.lower(), prompt_extra=extra)
         # Storage: keep ONLY what the AI accepted as relevant to this portfolio.
         # The tape is ~1,400 items a run and the regex gate cannot tell a
         # hydrogen-pilot notice from a lending regulation (both are Chinese
@@ -8268,7 +8703,7 @@ def analyze_macro(macro_items, config, secrets, conn, run_start, pseudo="MACRO")
                 # firehose this replaced.
                 text = f"{it.get('title', '')} {it.get('title_en', '')} " \
                        f"{it.get('snippet', '')}"
-                if market_noise(text) or not (wants_macro_tier(text)
+                if market_noise(text) or not (wants_macro_tier(text, extra=macro_extra)
                                               or is_sector_regulation(text)):
                     it["_drop_reason"] = "no_ai_verdict_strict_screen"
                     rejected.append(it)
@@ -8286,8 +8721,11 @@ def analyze_macro(macro_items, config, secrets, conn, run_start, pseudo="MACRO")
                 print(f"      dropped: {(it.get('title') or '')[:66]}")
         # One row per EVENT: promote the canonical item of each event into
         # `news` before writing the AI fields back (the row must exist first).
-        promoted, copies, known = promote_run(conn, kept, run_id=run_start,
-                                              tickers=["MACRO"])
+        # Pass explicit batch_sids so promoting MACRO does not close GLOBAL's
+        # staging rows before GLOBAL is analyzed.
+        promoted, copies, known = promote_run(
+            conn, kept, run_id=None if batch_sids else run_start,
+            tickers=None if batch_sids else ["MACRO"], staging_ids=batch_sids)
         if copies or known:
             print(f"  [{pseudo.lower()}] {len(kept)} item(s) -> {promoted} "
                   f"event row(s); {copies} same-event copy(ies) + {known} "
@@ -8326,10 +8764,12 @@ def analyze_macro(macro_items, config, secrets, conn, run_start, pseudo="MACRO")
         text = f"{it.get('title', '')} {it.get('snippet', '')}"
         if market_noise(text):
             continue
-        if wants_macro_tier(text) or is_sector_regulation(text):
+        if wants_macro_tier(text, extra=macro_extra) or is_sector_regulation(text):
             keep.append(it)
-    if conn is not None and keep:
-        promote_run(conn, keep, run_id=run_start)
+    if conn is not None and (keep or batch_sids):
+        promote_run(conn, keep, run_id=None if batch_sids else run_start,
+                    tickers=None if batch_sids else ["MACRO"],
+                    staging_ids=batch_sids)
     if len(macro_items) != len(keep):
         print(f"  [{pseudo.lower()}] no AI triage: strict gate kept {len(keep)} of "
               f"{len(macro_items)} candidate(s).")
@@ -8347,12 +8787,16 @@ def analyze_macro(macro_items, config, secrets, conn, run_start, pseudo="MACRO")
             it["importance"] = 1
             it["push"] = False
             it["reason"] = "No AI API key - stored only"
+            if conn is not None:
+                update_news_ai(conn, it)
         return []
     for it in keep:
         it["title_en"] = it.get("title", "")
         it["impact"] = ""
         it["importance"] = 8 if pseudo == "MACRO" else 5
         it["push"] = True
+        if conn is not None:
+            update_news_ai(conn, it)
     cap = _cfg_int(config, "macro_max_per_run", 3) if pseudo == "MACRO" \
         else _cfg_int(config, "global_markets_max_per_run", GLOBAL_MARKETS_MAX_PER_RUN)
     return keep[:cap]
@@ -8400,6 +8844,7 @@ def collect_sector_watch(sector_report, conn, config, secrets, run_start,
     for ticker, items in (sector_report or {}).items():
         if not items:
             continue
+        batch_sids = [it.get("_staging_id") for it in items if it.get("_staging_id")]
         reviewed = ai_analyze(items, config, secrets,
                               {ticker: meta_map.get(ticker, {})}, conn=conn,
                               run_start=run_start, prompt_mode="sector",
@@ -8412,7 +8857,11 @@ def collect_sector_watch(sector_report, conn, config, secrets, run_start,
                                             "2-4 = generic industry commentary. "
                                             "Score generic commentary LOW and "
                                             "set push=false for it.\n"))
-        promoted, copies, known = promote_run(conn, reviewed, run_id=run_start)
+        # Scope promotion strictly to this ticker's sector staging IDs so
+        # un-analyzed company news for the same ticker stays recoverable.
+        promoted, copies, known = promote_run(
+            conn, reviewed, run_id=None if batch_sids else run_start,
+            staging_ids=batch_sids)
         if copies or known:
             print(f"  [sector] {len(reviewed)} item(s) -> {promoted} event row(s); "
                   f"{copies} copy(ies) + {known} repeat(s) not stored again.")
@@ -8468,9 +8917,29 @@ def build_snapshot(conn, hours=24, limit=10):
 TELEGRAM_MAX_CHARS = 4000
 
 
+def _safe_html_cut(block, limit):
+    """Pick a split index <= limit that avoids cutting inside an HTML tag or <a>...</a>."""
+    cut = block.rfind("\n", 0, limit)
+    if cut <= 0:
+        cut = block.rfind(" ", 0, limit)
+    if cut <= 0:
+        cut = limit
+    # Never split inside an open <...> tag (e.g. <a href="...").
+    last_lt = block.rfind("<", 0, cut)
+    last_gt = block.rfind(">", 0, cut)
+    if last_lt > last_gt and last_lt > 0:
+        cut = last_lt
+    # Never split between <a ...> and its closing </a>.
+    last_a_open = block.rfind("<a ", 0, cut)
+    last_a_close = block.rfind("</a>", 0, cut)
+    if last_a_open > last_a_close and last_a_open > 0:
+        cut = last_a_open
+    return cut if cut > 0 else limit
+
+
 def _split_message(message):
     """Split a long digest into <= TELEGRAM_MAX_CHARS chunks at blank lines
-    (hard-splitting a single oversized block, e.g. a huge URL, on whitespace)."""
+    (hard-splitting a single oversized block safely outside HTML tags)."""
     if len(message) <= TELEGRAM_MAX_CHARS:
         return [message]
     chunks = []
@@ -8483,8 +8952,7 @@ def _split_message(message):
             if current:
                 chunks.append(current)
             while len(block) > TELEGRAM_MAX_CHARS:
-                cut = block.rfind(" ", 0, TELEGRAM_MAX_CHARS)
-                cut = cut if cut > 0 else TELEGRAM_MAX_CHARS
+                cut = _safe_html_cut(block, TELEGRAM_MAX_CHARS)
                 chunks.append(block[:cut])
                 block = block[cut:].lstrip()
             current = block
@@ -8500,41 +8968,59 @@ def send_telegram(token, chat_id, message, parse_mode=None):
     If Telegram rejects the markup (a 400 "can't parse entities"), the chunk is
     re-sent as PLAIN TEXT with the links expanded back to bare URLs - Telegram
     auto-links those, so a formatting mistake degrades the digest rather than
-    silencing it. A digest that never arrives because of an escaping bug would
-    be far worse than one with an ugly link.
+    silencing it. Network/timeout errors do NOT trigger the plain-text fallback
+    (which would duplicate a message that Telegram already accepted).
     """
-    if not token or not chat_id:
+    if NO_WRITE or not token or not chat_id:
         return False, "plain"
     url = TELEGRAM_API.format(token=token)
     mode = parse_mode if parse_mode is not None else TELEGRAM_PARSE_MODE
     used_plain = False
     ok = True
     for chunk in _split_message(message):
-        sent = False
-        if mode:
-            try:
-                resp = requests.post(url, timeout=15, data={
-                    "chat_id": chat_id, "text": chunk, "parse_mode": mode,
-                    "disable_web_page_preview": "true"})
-                resp.raise_for_status()
-                sent = True
-            except Exception as exc:
-                body = ""
-                try:
-                    body = (exc.response.text or "")[:200] if exc.response is not None else ""
-                except Exception:
-                    body = ""
-                print(f"  [warn] Telegram rejected {mode} markup, falling back to "
-                      f"plain text: {exc} {body}", file=sys.stderr)
-        if not sent:
+        if not mode:
             used_plain = True
             try:
                 resp = requests.post(url, timeout=15, data={
-                    "chat_id": chat_id, "text": html_to_plain(chunk)})
+                    "chat_id": chat_id, "text": chunk})
                 resp.raise_for_status()
             except Exception as exc:
                 ok = False
                 print(f"  [error] Telegram send failed: {exc}", file=sys.stderr)
+            continue
+        fallback_to_plain = False
+        try:
+            resp = requests.post(url, timeout=15, data={
+                "chat_id": chat_id, "text": chunk, "parse_mode": mode,
+                "disable_web_page_preview": "true"})
+            resp.raise_for_status()
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            body = ""
+            try:
+                body = (exc.response.text or "")[:200] if exc.response is not None else ""
+            except Exception:
+                body = ""
+            if status == 400:
+                fallback_to_plain = True
+                print(f"  [warn] Telegram rejected {mode} markup, falling back to "
+                      f"plain text: {exc} {body}", file=sys.stderr)
+            else:
+                ok = False
+                print(f"  [error] Telegram send failed ({mode}): {exc} {body}",
+                      file=sys.stderr)
+        if fallback_to_plain:
+            used_plain = True
+            # Expanding <a href="..."> back to bare URLs can push a chunk past
+            # Telegram's 4096-char limit, so re-split before posting.
+            for plain_part in _split_message(html_to_plain(chunk)):
+                try:
+                    resp = requests.post(url, timeout=15, data={
+                        "chat_id": chat_id, "text": plain_part})
+                    resp.raise_for_status()
+                except Exception as exc:
+                    ok = False
+                    print(f"  [error] Telegram send failed: {exc}", file=sys.stderr)
     return ok, ("plain" if used_plain else "html")
 
 
@@ -8582,7 +9068,8 @@ def _tg_esc(value):
 
 def _tg_link(url, label):
     """An explicit clickable link with a short label."""
-    return f'<a href="{_tg_esc(url)}">{_tg_esc(label)}</a>'
+    href = _tg_esc(url).replace('"', "&quot;")
+    return f'<a href="{href}">{_tg_esc(label)}</a>'
 
 
 def _short_host(url):
@@ -8901,12 +9388,14 @@ VETO_MAX_IMPORTANCE = 5
 
 def push_decision_counts(enriched):
     """Per-reason counters for the 'why wasn't this pushed' run log."""
-    counts = {"irrelevant": 0, "undated": 0, "too_old": 0, "repeat": 0,
-              "event_repeat": 0, "same_story": 0, "dup": 0, "known": 0,
-              "vetoed": 0, "below_floor": 0, "no_seat": 0}
+    counts = {"irrelevant": 0, "ai_unavailable": 0, "undated": 0, "too_old": 0,
+              "repeat": 0, "event_repeat": 0, "same_story": 0, "dup": 0,
+              "known": 0, "vetoed": 0, "below_floor": 0, "no_seat": 0}
     for it in enriched:
         if it.get("relevant") is False:
             counts["irrelevant"] += 1
+        elif it.get("_ai_unavailable"):
+            counts["ai_unavailable"] += 1
         elif it.get("_undated"):
             counts["undated"] += 1
         elif it.get("_too_old"):
@@ -8919,7 +9408,7 @@ def push_decision_counts(enriched):
             counts["dup"] += 1
         elif it.get("is_known"):
             counts["known"] += 1
-        elif it.get("_vetoed") or not it.get("push", True):
+        elif it.get("_vetoed"):
             counts["vetoed"] += 1
         elif it.get("_below_floor"):
             counts["below_floor"] += 1
@@ -8963,25 +9452,25 @@ SCHEDULE_LABELS = {
 }
 
 
+def _schedule_delta_sec(now_et, target):
+    """Shortest circular wall-clock distance (seconds) across midnight."""
+    delta = abs((datetime.combine(now_et.date(), now_et.time())
+                 - datetime.combine(now_et.date(), target)).total_seconds())
+    return min(delta, 86400.0 - delta)
+
+
 def _run_label(now_et):
     """'china-morning' / 'pre-open' for a scheduled run time, else 'manual'."""
     for target, label in SCHEDULE_LABELS.items():
-        delta = abs((datetime.combine(now_et.date(), now_et.time())
-                     - datetime.combine(now_et.date(), target)).total_seconds())
-        if delta <= SCHEDULE_TOLERANCE_MIN * 60:
+        if _schedule_delta_sec(now_et, target) <= SCHEDULE_TOLERANCE_MIN * 60:
             return label
     return "manual"
 
 
 def _schedule_guard(now_et):
     """Exit without doing any work unless now is close to a scheduled run time."""
-    now_t = now_et.time()
     for target in SCHEDULE_RUN_TIMES:
-        delta = abs(
-            (datetime.combine(now_et.date(), now_t)
-             - datetime.combine(now_et.date(), target)).total_seconds()
-        )
-        if delta <= SCHEDULE_TOLERANCE_MIN * 60:
+        if _schedule_delta_sec(now_et, target) <= SCHEDULE_TOLERANCE_MIN * 60:
             return
     print(f"[{now_et.strftime('%Y-%m-%d %H:%M %Z')}] "
           f"Outside scheduled times (00:00 / 9:15 ET) - skipping.")
@@ -9158,29 +9647,46 @@ def main():
         conn = _readonly_db() if preview else _db()
         rules = {"low_score": set(), "off_topic_macro": set(),
                  "junk_content": set(), "unrelated": set()}
-        meta_all = load_config().get("ticker_meta") or {}
-        for rid, tk, raw, en, snippet, imp, pushed in conn.execute(
-                "SELECT id, ticker, title_raw, title_en, snippet, importance, pushed "
-                "FROM news").fetchall():
+        cfg = load_config()
+        sec = load_secrets()
+        macro_extra = [str(k) for k in (cfg.get("macro_keywords") or []) if str(k).strip()]
+        eff_cache = {}
+        res_cache = {}
+        for rid, tk, src, raw, en, snippet, imp, pushed in conn.execute(
+                "SELECT id, ticker, source, title_raw, title_en, snippet, "
+                "importance, pushed FROM news").fetchall():
             title = f"{raw or ''} {en or ''}".strip()
             text = f"{title} {snippet or ''}"
-            if is_junk_content(title):
+            if (src or "") not in ("SEC", "HKEX") and is_junk_content(title):
                 rules["junk_content"].add(rid)
                 continue
-            if (tk or "").upper() == "MACRO":
-                if not (wants_macro_tier(text) or is_sector_regulation(text)):
+            tku = (tk or "").upper()
+            if tku == "MACRO":
+                if not (wants_macro_tier(text, extra=macro_extra)
+                        or is_sector_regulation(text)):
                     rules["off_topic_macro"].add(rid)
                 continue
-            meta = meta_all.get((tk or "").upper())
+            base_tk = tku.split("~", 1)[0]
+            if base_tk not in eff_cache:
+                try:
+                    eff_cache[base_tk] = ensure_company_meta(
+                        base_tk, cfg, sec, persist=False, allow_discovery=False)
+                except Exception:
+                    eff_cache[base_tk] = (cfg.get("ticker_meta") or {}).get(base_tk) or {}
+                res_cache[base_tk] = (resolve_relevance(eff_cache[base_tk])
+                                      if eff_cache[base_tk] else None)
+            meta = eff_cache.get(base_tk)
+            resolved = res_cache.get(base_tk)
             # The relevance rule only removes rows that were NEVER delivered.
             # Re-checking the gate can disagree with the judgement the run made
             # at the time (a peer's news, a parent-group entity), and deleting
             # something the user actually received is the one irreversible
             # mistake here. Junk content and off-topic macro are different: those
             # are junk whether or not they were sent.
-            if meta and not pushed and passes_relevance(
-                    {"ticker": tk, "title": raw or "", "snippet": snippet or ""},
-                    meta, resolve_relevance(meta)) == "unrelated":
+            if meta and resolved and not pushed and passes_relevance(
+                    {"ticker": base_tk, "source": src or "",
+                     "title": raw or "", "snippet": snippet or ""},
+                    meta, resolved) == "unrelated":
                 rules["unrelated"].add(rid)
             elif not pushed and imp is not None and imp <= threshold:
                 rules["low_score"].add(rid)
@@ -9351,8 +9857,12 @@ def main():
     # NOTE: do NOT combine this with --no-write: that swaps the session onto an
     # in-memory database (by design), so there is nothing to scan or delete.
     if "--purge-macro-noise" in sys.argv or "--purge-macro-noise-dry" in sys.argv:
-        dry = "--purge-macro-noise-dry" in sys.argv
-        conn = _db()
+        dry = ("--purge-macro-noise-dry" in sys.argv) or NO_WRITE
+        if dry and not os.path.exists(DB_FILE):
+            print(json.dumps({"ok": True, "deleted": 0, "scanned": 0,
+                              "dry_run": True}, ensure_ascii=False))
+            sys.exit(0)
+        conn = _readonly_db() if dry else _db()
         deleted, scanned = purge_macro_noise(conn, dry_run=dry)
         conn.close()
         print(json.dumps({"ok": True, "deleted": deleted, "scanned": scanned,
@@ -9396,7 +9906,12 @@ def main():
                 pushed_only = True
         config = load_config()
         secrets = load_secrets()
-        conn = _db()
+        if NO_WRITE and not os.path.exists(DB_FILE):
+            print(json.dumps({"ok": True, "translated": 0, "considered": 0,
+                              "pushed_only": pushed_only, "ticker": ticker_arg},
+                             ensure_ascii=False))
+            sys.exit(0)
+        conn = _readonly_db() if NO_WRITE else _db()
         n, considered = translate_stored_news(
             conn, config, secrets, limit=limit, pushed_only=pushed_only,
             ticker=ticker_arg, dry_run=NO_WRITE)
@@ -9412,14 +9927,17 @@ def main():
                          ensure_ascii=False))
         sys.exit(0)
 
-    if "--dump-news" in sys.argv:
+    if any(a == "--dump-news" or a.startswith("--dump-news=") for a in sys.argv):
         ticker_arg = None
         for a in sys.argv:
             if a.startswith("--dump-news"):
                 parts = a.split("=", 1)
                 if len(parts) == 2 and parts[1].strip():
                     ticker_arg = parts[1].strip().upper()
-        conn = _db()
+        if NO_WRITE and not os.path.exists(DB_FILE):
+            print("[]")
+            sys.exit(0)
+        conn = _readonly_db() if NO_WRITE else _db()
         print(json.dumps(list_news(conn, ticker=ticker_arg), ensure_ascii=False))
         conn.close()
         sys.exit(0)
@@ -9463,7 +9981,7 @@ def main():
                          ensure_ascii=False))
         sys.exit(0 if res["deleted"] else 1)
 
-    dry_run = "--dry-run" in sys.argv
+    dry_run = ("--dry-run" in sys.argv) or NO_WRITE
     snapshot = "--snapshot" in sys.argv  # manual run: always deliver (current picture)
 
     # One run at a time: cron and the panel's "Run now" can otherwise overlap,
@@ -9549,7 +10067,7 @@ def main():
     if stale_lookup:
         print(f"  [lookup] dropped {len(stale_lookup)} ticker(s) no longer "
               f"configured: " + ", ".join(stale_lookup) + ".")
-    pruned, vacuumed = prune_db(conn)
+    pruned, vacuumed = prune_db(conn, config=config)
     if pruned:
         print(f"  [db] rolling cleanup removed {pruned} old row(s) "
               f"(news > {NEWS_RETENTION_DAYS}d, hashes > {SEEN_RETENTION_DAYS}d).")
@@ -9570,8 +10088,13 @@ def main():
     # the AI/push stage - the mark-seen-before-push gap). They flow through
     # the normal AI analysis, floor, veto and caps below like fresh items.
     rescued = rescue_orphans(conn, config)
+    rescued_macro = [it for it in rescued
+                     if (it.get("ticker") or "").upper() in PSEUDO_TICKERS]
+    rescued_stock = [it for it in rescued
+                     if (it.get("ticker") or "").upper() not in PSEUDO_TICKERS]
+    if rescued_stock:
+        all_new.extend(rescued_stock)
     if rescued:
-        all_new.extend(rescued)
         record["rescued_items"] = len(rescued)
         print(f"  [recovery] re-queued {len(rescued)} unanalyzed item(s) from "
               f"a previous interrupted run.")
@@ -9982,12 +10505,14 @@ def main():
                     continue
                 seen_p.add(p.lower())
                 parts.append(f'"{p}"' if " " in p else p)
-            en_query = " OR ".join(parts) + " when:14d"
-            fetch_source(
-                "GoogleNews",
-                lambda sd: fetch_rss(google_news_url(en_query, "en"), ticker, sd,
-                                     source="GoogleNews", lang="en"),
-                src_status("google_news_en"))
+            en_terms_q = " OR ".join(parts)
+            en_query = (f"({en_terms_q}) when:14d" if len(parts) > 1 else f"{en_terms_q} when:14d") if parts else ""
+            if en_query:
+                fetch_source(
+                    "GoogleNews",
+                    lambda sd: fetch_rss(google_news_url(en_query, "en"), ticker, sd,
+                                         source="GoogleNews", lang="en"),
+                    src_status("google_news_en"))
 
         # 3.2) Substack deep dives & research notes (free): combines a strict
         #      `site:substack.com` query (discovering new authors) with native
@@ -10097,37 +10622,35 @@ def main():
             else:
                 # Company-name-only neural query: no sector words, so the
                 # results have a chance of surviving the relevance gate.
-                exa_query = " ".join(zh_terms[:2] + en_terms[:1])
-                fetch_source(
-                    "Exa",
-                    lambda sd: fetch_exa(exa_query, secrets, config, sd,
-                                         limit=5, category="news"),
-                    src_status("exa"))
+                exa_query = " ".join(zh_terms[:2] + en_terms[:1]).strip()
+                if exa_query:
+                    fetch_source(
+                        "Exa",
+                        lambda sd: fetch_exa(exa_query, secrets, config, sd,
+                                             limit=5, category="news"),
+                        src_status("exa"))
 
         # 4) Company RSS feeds (configured per ticker) - source "RSS".
-        feeds = config.get("rss_feeds", {}).get(ticker, [])
+        feeds = (config.get("rss_feeds") or {}).get(ticker) or []
         if feeds:
-            last = get_last_fetched(conn, ticker, "RSS")
-            since_dt = (datetime.strptime(last, "%Y-%m-%d %H:%M:%S").replace(tzinfo=EASTERN)
-                        if last else datetime.now(EASTERN) - timedelta(hours=initial_hours))
-            rss_ok = True
-            rss_items = []
-            for feed_url in feeds:
-                feed_items = fetch_rss(feed_url, ticker, since_dt, source="RSS", lang="en")
-                if feed_items is None:
-                    rss_ok = False
-                    print(f"  [warn] {ticker} RSS {feed_url} failed - NOT advancing delta.")
-                    continue
-                rss_items.extend(feed_items)
-            if rss_items:
-                for item in rss_items:
-                    item["_source_status"] = {"status": "warn", "note": "own feed"}
-                ingest_items(conn, all_new, "RSS", rss_items, ticker, since_dt,
-                             max_news_age_hours, relevance_resolved=relevance_resolved,
-                             sector_watch=sector_watch, sector_items=_sector_items,
-                             run_start=run_start, report=ingest_report)
-            if rss_ok:
-                set_last_fetched(conn, ticker, "RSS", now_utc_str)
+            def _fetch_company_rss(sd, _feeds=feeds, _tk=ticker):
+                rss_ok = True
+                rss_items = []
+                for feed_url in _feeds:
+                    feed_items = fetch_rss(feed_url, _tk, sd, source="RSS", lang="en")
+                    if feed_items is None:
+                        rss_ok = False
+                        print(f"  [warn] {_tk} RSS {feed_url} failed - NOT advancing delta.")
+                        continue
+                    rss_items.extend(feed_items)
+                if not rss_ok and not rss_items:
+                    return None
+                return rss_items
+
+            fetch_source(
+                "RSS",
+                _fetch_company_rss,
+                {"status": "warn", "note": "own feed"})
 
         # Visibility: the relevance gate is the difference between a useful
         # digest and a firehose, so log exactly what it removed and why.
@@ -10169,8 +10692,18 @@ def main():
     macro_items = collect_macro_items(conn, config, secrets, wire_cache, src_on,
                                       initial_hours, run_start, now_utc_str,
                                       max_age_hours=max_news_age_hours)
+    if rescued_macro:
+        seen_mh = {_hash_of(it) for it in macro_items}
+        for it in rescued_macro:
+            if _hash_of(it) not in seen_mh:
+                macro_items.append(it)
+                seen_mh.add(_hash_of(it))
     for it in macro_items:
-        it["_tier"] = news_tier(f"{it.get('title', '')} {it.get('snippet', '')}")
+        txt = f"{it.get('title', '')} {it.get('snippet', '')}"
+        tier = news_tier(txt, extra=macro_extra)
+        if tier == "ticker" and (it.get("source") == "Sector" or is_sector_regulation(txt)):
+            tier = "macro"
+        it["_tier"] = tier
     macro_core = [it for it in macro_items if it.get("_tier") == "macro"]
     # Global items stay on the "MACRO" pseudo-ticker they were STORED under:
     # relabelling the copies to "GLOBAL" made every later write (update_news_ai,
@@ -10197,10 +10730,34 @@ def main():
         print(f"  {len(global_items)} global-markets item(s) -> "
               f"{len(global_pushed)} pushed.")
     elif global_items:
-        print(f"  {len(global_items)} global-markets item(s) stored, not pushed "
+        # Close these staging rows intentionally so promote_stale_staging() does
+        # not treat them as an interrupted run on the next cycle.
+        g_sids = [it.get("_staging_id") for it in global_items if it.get("_staging_id")]
+        if g_sids:
+            promote_run(conn, [], staging_ids=g_sids)
+        print(f"  {len(global_items)} global-markets item(s) skipped "
               f"(global_markets is OFF - enable it in the panel if you want a "
               f"GLOBAL MARKETS section).")
     pending["GLOBAL MARKETS"] = (global_items, global_pushed)
+
+    # Re-queue previously AI-scored rows whose Telegram send failed last run
+    # (zero extra LLM tokens).
+    delivery_retries = rescue_failed_deliveries(conn, config)
+    retry_stock = [it for it in delivery_retries
+                   if (it.get("ticker") or "").upper() not in PSEUDO_TICKERS]
+    retry_macro = [it for it in delivery_retries
+                   if (it.get("ticker") or "").upper() in PSEUDO_TICKERS]
+    if retry_macro:
+        macro_cap = _cfg_int(config, "macro_max_per_run", 3)
+        seen_m = {_hash_of(it) for it in macro_pushed}
+        for it in retry_macro:
+            if _hash_of(it) not in seen_m and len(macro_pushed) < macro_cap:
+                macro_pushed.append(it)
+                seen_m.add(_hash_of(it))
+        pending["CHINA MACRO"] = (list(macro_core) + retry_macro, macro_pushed)
+    if delivery_retries:
+        print(f"  [retry] re-queued {len(delivery_retries)} item(s) from a "
+              f"previous failed Telegram delivery (no extra AI calls).")
 
     macro_digest = format_macro(macro_pushed)
     global_digest = format_global_markets(global_pushed)
@@ -10259,10 +10816,19 @@ def main():
             if NO_WRITE:
                 continue
             try:
-                insert_news(conn, it)
-                if it.get("_staging_id"):
-                    conn.execute("UPDATE staging SET promoted=1 WHERE id=?",
-                                 (it["_staging_id"],))
+                if it.get("rescued"):
+                    # Do not burn a retry attempt on a backlog item deferred by
+                    # the per-run cap before AI analysis even saw it.
+                    conn.execute(
+                        "UPDATE news SET rescues = MAX(0, COALESCE(rescues, 0) - 1) "
+                        "WHERE ticker=? AND source=? AND item_hash=?",
+                        (it["ticker"], it["source"], _hash_of(it)))
+                else:
+                    insert_news(conn, it)
+                sids = ([it["_staging_id"]] if it.get("_staging_id") else []) + list(
+                    it.get("_superseded_staging_ids") or [])
+                for sid in sids:
+                    conn.execute("UPDATE staging SET promoted=1 WHERE id=?", (sid,))
                 deferred += 1
             except Exception:
                 pass
@@ -10288,55 +10854,8 @@ def main():
         except Exception as exc:
             print(f"  [warn] translating stored titles failed: {exc}", file=sys.stderr)
 
-    if not all_new and not macro_pushed and not global_pushed and not sector_pushed:
-        print("  No new items - nothing to do.")
-        extra_digests = []
-        if macro_digest:
-            extra_digests.append(("CHINA MACRO", macro_digest))
-        if global_digest:
-            extra_digests.append(("GLOBAL MARKETS", global_digest))
-        if sector_digest:
-            extra_digests.append(("SECTOR CONTEXT", sector_digest))
-        if extra_digests:
-            if dry_run:
-                for name, msg in extra_digests:
-                    print("\n" + "=" * 60)
-                    print(f"DRY RUN - {name}:")
-                    print("=" * 60)
-                    print(msg)
-                    print("=" * 60)
-            elif token and chat_id:
-                for name, msg in extra_digests:
-                    if not send_telegram(token, chat_id, msg)[0]:
-                        record["alerts_failed"] = \
-                            record.get("alerts_failed", []) + [name.lower()]
-                    else:
-                        print(f"  {name} digest sent.")
-        elif snapshot and token and chat_id and not dry_run:
-            # Manual run with nothing new: deliver the current picture instead.
-            snap_msg = build_snapshot(conn)
-            if snap_msg and send_telegram(token, chat_id, snap_msg)[0]:
-                print("  Manual snapshot sent (nothing new since last run - current picture).")
-            elif snap_msg:
-                record["alerts_failed"] = record.get("alerts_failed", []) + ["snapshot"]
-            else:
-                print("  Manual snapshot: nothing notable in the last 24h - nothing sent.")
-        elif snapshot and dry_run:
-            snap_msg = build_snapshot(conn)
-            if snap_msg:
-                print("\n" + "=" * 60)
-                print("DRY RUN - manual snapshot would be sent:")
-                print("=" * 60)
-                print(snap_msg)
-                print("=" * 60)
-            else:
-                print("  (snapshot: nothing notable in the last 24h)")
-        conn.close()
-        record["duration_sec"] = round((datetime.now(EASTERN) - start_time).total_seconds(), 2)
-        append_run_record(record)
-        return
-
     pushed = []
+    enriched = []
     if all_new:
         # ---- AI analysis: translate + summarize + score + dedup in ONE call
         # per ticker (the seen-ledger history is folded into the prompt, so no
@@ -10350,12 +10869,21 @@ def main():
         if copies or known or irrel:
             print(f"  [events] {len(enriched)} item(s) -> {promoted} event row(s); "
                   f"{copies} copy(ies) + {known} repeat(s) + {irrel} irrelevant not stored.")
+    if retry_stock:
+        seen_e = {(it.get("ticker"), it.get("source"), _hash_of(it)) for it in enriched}
+        for it in retry_stock:
+            k = (it.get("ticker"), it.get("source"), _hash_of(it))
+            if k not in seen_e:
+                enriched.append(it)
+                seen_e.add(k)
+    if enriched:
         # Push selection FIRST: the regulatory force-push mutates importance /
         # category in place, so it must run before update_news_ai persists the
         # boosted values (otherwise the DB would show the pre-boost score).
         pushed = select_push_items(enriched, config, conn=conn, now=start_time)
         for it in enriched:
-            update_news_ai(conn, it)
+            if not it.get("_delivery_retry"):
+                update_news_ai(conn, it)
         # Delivery state is deferred to persist_push_state() once we know which
         # sections Telegram accepted.
         pending["DIGEST"] = (enriched, pushed)
@@ -10370,14 +10898,24 @@ def main():
             print("  Not pushed: " + ", ".join(f"{k}={v}" for k, v in
                                                sorted(reasons.items(),
                                                       key=lambda kv: -kv[1])) + ".")
+    elif not macro_pushed and not global_pushed and not sector_pushed:
+        print("  No new items - nothing to do.")
 
     # The "and N more stored" number comes from the DATABASE, not from all_new:
     # items trimmed by the per-run cap and same-story copies were inserted but
     # never entered all_new, so the old arithmetic understated the archive.
+    # Subtract items about to be pushed in THIS run (persist_push_state marks
+    # pushed=1 only after Telegram accepts them).
     try:
-        stored_count = conn.execute(
+        unpushed_this_run = conn.execute(
             "SELECT COUNT(*) FROM news WHERE pushed=0 AND first_seen >= ?",
             (run_start,)).fetchone()[0]
+        pushed_this_run = sum(
+            1 for it in (list(pushed) + list(macro_pushed)
+                         + list(global_pushed) + list(sector_pushed))
+            if (it.get("first_seen") or "") >= run_start
+        )
+        stored_count = max(0, unpushed_this_run - pushed_this_run)
     except sqlite3.Error:
         stored_count = max(0, len(all_new) - len(pushed))
     digest = format_digest(pushed, len(tickers),
@@ -10397,6 +10935,7 @@ def main():
         digests.append(("SECTOR CONTEXT", sector_digest))
 
     delivered = set()
+    failed_sections = set()
     if digests:
         if dry_run:
             for name, msg in digests:
@@ -10410,6 +10949,7 @@ def main():
                 if send_telegram(token, chat_id, msg)[0]:
                     delivered.add(name)
                 else:
+                    failed_sections.add(name)
                     record["alerts_failed"] = \
                         record.get("alerts_failed", []) + [name.lower()]
                     print(f"  [warn] Telegram rejected the {name} section - its "
@@ -10447,15 +10987,16 @@ def main():
             print("=" * 60)
         else:
             print("  (snapshot: nothing notable in the last 24h)")
-    else:
+    elif enriched or macro_pushed or global_pushed or sector_pushed:
         print("  No items to push - nothing sent.")
 
     # ---- persist delivery state: only what Telegram actually accepted ----
-    sent_count = persist_push_state(conn, pending, delivered, now=start_time)
+    sent_count = persist_push_state(conn, pending, delivered, now=start_time,
+                                    failed_sections=failed_sections)
     record["sent_items"] = sent_count
-    if pending and not delivered and not dry_run and token and chat_id:
-        print(f"  NOTE: nothing was delivered, so all {sum(len(g) for g, _ in pending.values())} "
-              f"candidate item(s) stay un-pushed and will be retried next run.")
+    if failed_sections and not delivered and not dry_run and token and chat_id:
+        print("  NOTE: nothing was delivered, so failed section item(s) "
+              "are flagged for retry next run.")
 
     conn.close()
     record["source_stats"] = source_stats
@@ -10541,7 +11082,10 @@ if __name__ == "__main__":
         # KeyboardInterrupt is a BaseException, so it needs naming explicitly -
         # `except Exception` alone would let Ctrl-C escape unrecorded.
         import traceback
-        traceback.print_exc()
+        try:
+            traceback.print_exc()
+        except Exception:
+            pass
         try:
             _record_crash(exc)
         except Exception:

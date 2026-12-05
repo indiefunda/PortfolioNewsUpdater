@@ -77,8 +77,9 @@ stored = conn.execute("SELECT title_raw, sources_count, also_seen FROM news ORDE
 for t, cnt, als in stored:
     print(f"    [{cnt} outlets] {t[:64]}")
 counts = sorted(c for _, c, _ in stored)
-check("the audit event records its 9 outlets", counts == [1, 1, 9], counts)
-audit = [s for s in stored if s[1] == 9][0]
+# 1,3,4,5,6,7,8(->6->9),9,11,12 = 10 outlets folded into canonical #9 (1+1+10 = 12).
+check("the audit event records its 10 outlets", counts == [1, 1, 10], counts)
+audit = [s for s in stored if s[1] == 10][0]
 check("other outlets are kept on the canonical row",
       "Jiemian" in (audit[2] or "") and "SinaWap" in (audit[2] or ""),
       (audit[2] or "")[:80])
@@ -115,7 +116,7 @@ digest = nu.format_digest(nu.promote_run.__wrapped__ if False else
                           [dict(items[8], title_en="NIFA: 15 platforms submit audit reports",
                                 reason="sector-wide audit", impact="applies to LX/QFIN")],
                           6, stored_count=2)
-check("digest shows '9 outlets'", "9 outlets" in (digest or ""), (digest or "")[:120])
+check("digest shows '10 outlets'", "10 outlets" in (digest or ""), (digest or "")[:120])
 
 conn.close()
 for suffix in ("", "-wal", "-shm"):
