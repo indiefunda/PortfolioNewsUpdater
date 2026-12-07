@@ -634,19 +634,25 @@ def export(db_path, out_dir, embed=False, hosted=False, firebase_config=None):
     hosted=True emits the Firestore-backed page and copies firebase-boot.js
     instead of writing news.json - the data lives in Firestore behind auth.
     """
-    if not os.path.exists(db_path):
-        raise SystemExit(f"database not found: {db_path}")
-    items = read_items(db_path)
-    configured = configured_tickers(db_path)
-    items = current_items(items, configured)
-    payload = build_payload(items, configured)
-    os.makedirs(out_dir, exist_ok=True)
-
-    head = ""
+    if hosted and embed:
+        raise SystemExit("cannot combine --hosted and --embed (would inline private data into public HTML)")
     if hosted:
         if not firebase_config:
             raise SystemExit("--hosted needs --firebase-config=PATH (the JSON "
                              "Firebase console gives you for a web app)")
+        items = []
+        payload = build_payload([], [])
+    else:
+        if not os.path.exists(db_path):
+            raise SystemExit(f"database not found: {db_path}")
+        items = read_items(db_path)
+        configured = configured_tickers(db_path)
+        items = current_items(items, configured)
+        payload = build_payload(items, configured)
+    os.makedirs(out_dir, exist_ok=True)
+
+    head = ""
+    if hosted:
         head = HOSTED_HEAD.replace(
             "__FIREBASE_CONFIG__",
             json.dumps(validate_firebase_config(firebase_config), ensure_ascii=False))
@@ -928,16 +934,18 @@ def main():
         if a.startswith("--firebase-config="):
             with open(a.split("=", 1)[1].strip(), encoding="utf-8") as fh:
                 firebase_config = json.load(fh)
+    hosted = "--hosted" in sys.argv
     path, count = export(db_path, out_dir, embed=embed,
-                         hosted="--hosted" in sys.argv,
+                         hosted=hosted,
                          firebase_config=firebase_config)
-    if "--hosted" in sys.argv:
+    if hosted:
         print(f"  [web] hosted build -> {path} (+ firebase-boot.js, no news.json)")
     else:
         size = os.path.getsize(os.path.join(out_dir, "news.json"))
         print(f"  [web] exported {count} item(s) -> {path} "
               f"(+ news.json, {size // 1024} KB)")
-    print(f"  [web] archive: {payload_tickers(db_path)}")
+    if not hosted or os.path.exists(db_path):
+        print(f"  [web] archive: {payload_tickers(db_path)}")
 
 
 if __name__ == "__main__":

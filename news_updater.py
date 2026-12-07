@@ -45,7 +45,6 @@ from pnu import (
     discovery as _pnu_discovery,
     history as _pnu_history,
     macro as _pnu_macro,
-    models as _pnu_models,
     pipeline as _pnu_pipeline,
     relevance as _pnu_relevance,
     state as _pnu_state,
@@ -81,9 +80,24 @@ _PNU_SUBMODULES = (
     _pnu_pipeline,
 )
 
-# Re-export every package symbol onto this facade module so existing callers
-# and `_audit/` tests importing `news_updater` continue to work transparently.
-_SKIP_EXPORT = frozenset({"annotations", "state"})
+# Live mutable state attributes owned by `pnu.state`. Served directly from
+# `_pnu_state` (never shadowed in `news_updater.__dict__`) so mutations inside
+# `pnu.*` are always visible and `unittest.mock.patch.object` sees live values.
+_LIVE_STATE_ATTRS = frozenset({
+    "BASE_DIR", "CONFIG_FILE", "SECRETS_FILE", "DB_FILE",
+    "RUN_HISTORY_FILE", "TAVILY_USAGE_FILE", "EXA_USAGE_FILE",
+    "DEEPSEEK_USAGE_FILE", "COMPANY_LOOKUP_FILE", "SEC_VALIDATE_FILE",
+    "RUN_LOCK_FILE", "NEWS_RETENTION_DAYS", "SEEN_RETENTION_DAYS",
+    "NO_WRITE", "BACKFILL_HOURS", "SEC_AVAILABLE", "Company", "set_identity",
+    "_DEEPSEEK_EXHAUSTED", "_CHEAP_CAP_WARNED", "_SEC_TICKER_CIK_CACHE",
+    "_GOOGLE_COOLDOWN_UNTIL", "_PAGE_DATE_USED", "_HKEX_STOCKID_CACHE",
+    "_READ_ERRORS", "_RUN_START", "_RUN_RECORD",
+})
+_LIVE_STATE_PREV: dict[str, list] = {}
+
+# Re-export non-live package symbols onto this facade module so existing
+# callers and `_audit/` tests importing `news_updater` work transparently.
+_SKIP_EXPORT = frozenset({"annotations", "state"}) | _LIVE_STATE_ATTRS
 for _mod in _PNU_SUBMODULES:
     for _name, _val in _mod.__dict__.items():
         if _name.startswith("__") or _name in _SKIP_EXPORT:
@@ -92,27 +106,43 @@ for _mod in _PNU_SUBMODULES:
             continue
         globals()[_name] = _val
 
-# Live state attributes always read through `pnu.state` so mutations made inside
-# `pnu.*` (e.g. `state.NO_WRITE = True` or `state._RUN_RECORD = ...`) are
-# immediately visible when accessed as `news_updater.<ATTR>`.
-_LIVE_STATE_ATTRS = frozenset(
-    k for k, v in _pnu_state.__dict__.items()
-    if not k.startswith("__") and not isinstance(v, _types.ModuleType) and not callable(v)
-)
-
 
 class _UpdaterFacade(_types.ModuleType):
-    def __getattribute__(self, name):
+    def __getattr__(self, name):
         live = super().__getattribute__("_LIVE_STATE_ATTRS")
         if name in live:
             return getattr(super().__getattribute__("_pnu_state"), name)
-        return super().__getattribute__(name)
+        raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
 
     def __setattr__(self, name, value):
+        live = super().__getattribute__("_LIVE_STATE_ATTRS")
+        if name in live:
+            st = super().__getattribute__("_pnu_state")
+            prev = super().__getattribute__("_LIVE_STATE_PREV")
+            stack = prev.setdefault(name, [])
+            stack.append(getattr(st, name))
+            if len(stack) > 16:
+                del stack[:-16]
+            setattr(st, name, value)
+            return
         super().__setattr__(name, value)
         for mod in super().__getattribute__("_PNU_SUBMODULES"):
             if name in mod.__dict__:
                 setattr(mod, name, value)
+
+    def __delattr__(self, name):
+        live = super().__getattribute__("_LIVE_STATE_ATTRS")
+        if name in live:
+            st = super().__getattribute__("_pnu_state")
+            prev = super().__getattribute__("_LIVE_STATE_PREV")
+            stack = prev.get(name)
+            if stack:
+                setattr(st, name, stack.pop())
+            return
+        super().__delattr__(name)
+
+    def __dir__(self):
+        return sorted(set(super().__dir__()) | super().__getattribute__("_LIVE_STATE_ATTRS"))
 
 
 for _obj in _gc.get_referrers(globals()):

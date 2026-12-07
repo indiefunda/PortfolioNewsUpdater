@@ -216,9 +216,10 @@ finally:
     cleanup_db(conn, dbp)
 
 # H2: main() does not early-return before maybe_send_quiet_heartbeat / source_stats
-nu_src = open(os.path.join(ROOT, "news_updater.py"), encoding="utf-8").read()
+pipeline_src = open(os.path.join(ROOT, "pnu", "pipeline.py"), encoding="utf-8").read()
 check("H2: 0-new-item early-return block removed before heartbeat/source_stats",
-      "if not all_new and not macro_pushed and not global_pushed and not sector_pushed:" not in nu_src)
+      "if not all_new and not macro_pushed and not global_pushed and not sector_pushed:" not in pipeline_src
+      and "maybe_send_quiet_heartbeat(" in pipeline_src)
 
 # H3: NO_WRITE blocks send_telegram and forces dry_run
 prev_nw = nu.NO_WRITE
@@ -229,7 +230,6 @@ try:
     check("H3: send_telegram refuses under NO_WRITE=True", ok_tg is False)
 finally:
     nu.NO_WRITE = prev_nw
-pipeline_src = open(os.path.join(ROOT, "pnu", "pipeline.py"), encoding="utf-8").read()
 check("H3: dry_run includes NO_WRITE in main()",
       'dry_run = ("--dry-run" in sys.argv) or state.NO_WRITE' in pipeline_src)
 

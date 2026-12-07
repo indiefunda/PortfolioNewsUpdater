@@ -187,12 +187,18 @@ Notes:
   note the new one if you had it written down.
 - **SSH will prompt about an unknown host key** after the restart. Accept it, or
   pass `--strict-host-key-checking=no` to `gcloud compute ssh`.
-- Check the time first: the news cron jobs run `1-5` (Mon–Fri) at 13:15/21:00 UTC
-  in summer. A weekend is a free window.
+- Check the time first: the news cron jobs run `1-5` (Mon–Fri) at 04:00/13:15 UTC
+  in summer (05:00/14:15 UTC in winter). A weekend is a free window.
 
-### Step 6 — Push the archive to Firestore
+### Step 6 — Configure the allowlist & push the archive to Firestore
 
-Run this **on the VM** (it reads the VM's own metadata server for credentials):
+Before syncing, decide **who can read the hosted page** (`firestore.rules` is
+fail-closed — an empty allowlist means nobody can read it):
+
+1. In the panel: **Configuration** → **Hosted page access** → enter your Google
+   email(s), comma-separated, then **Upload config to server**.
+2. Then run the sync **on the VM** (it reads the VM's own metadata server for
+   credentials and writes both the archive and `meta/status.allowed_emails`):
 
 ```bash
 python3 news_web.py --sync-firebase --project=YOUR-PROJECT-ID --dry-run
@@ -205,8 +211,9 @@ dry run needs no credentials and writes nothing. Then do it for real:
 python3 news_web.py --sync-firebase --project=YOUR-PROJECT-ID
 ```
 
-**Check it worked:** Firestore → **Data** shows a `news` collection with ~1,400
-documents and a `meta` collection with one `status` document.
+**Check it worked:** Firestore → **Data** shows a `news` collection with your
+documents and a `meta` collection with one `status` document containing your
+`allowed_emails`.
 
 ### Step 7 — Install the Firebase CLI and deploy
 
@@ -218,67 +225,66 @@ firebase login          # opens a browser; use the same Google account
 firebase --version      # sanity check
 ```
 
-Then, in this project folder:
+Make sure `.firebaserc` has **your** `YOUR-PROJECT-ID` (and update `"site"` in
+`firebase.json` if you are setting up your own site name rather than using the
+default `<project-id>.web.app`). Then, in this project folder (no local
+`news.db` is needed for `--hosted`):
 
 ```bash
 python news_web.py --out=web_public --hosted --firebase-config=firebase-config.json
 firebase deploy --only firestore:rules,hosting
 ```
 
-`.firebaserc` is already committed, so `firebase deploy` knows which project to
-use — no `firebase init` and no `firebase use` needed. The command prints your
-Hosting URL when it finishes.
+The command prints your Hosting URL when it finishes.
 
 ### Step 7b - Give it a meaningful name (optional)
 
-The default URL is `https://<project-id>.web.app`, and a project id like
-`keen-wavelet-275120` says nothing about what the page is. You do NOT need a new
-project or a paid domain to fix that: a Firebase project can host extra
-**sites**, each with its own `<name>.web.app` address, all reading the same
-Firestore.
+The default URL is `https://<project-id>.web.app`. You do NOT need a new
+project or a paid domain to give it a clean name: a Firebase project can host
+extra **sites**, each with its own `<name>.web.app` address, all reading the
+same Firestore.
 
 ```bash
-firebase hosting:sites:create stock-newsupdater    # the name becomes the URL
+firebase hosting:sites:create your-site-name    # the name becomes the URL
 ```
 
 Then pin it in `firebase.json` (inside `hosting`, next to `public`):
 
 ```json
-"site": "stock-newsupdater",
+"site": "your-site-name",
 ```
 
 and deploy again. Two follow-ups, or the page only half-works:
 
 1. **Authentication -> Settings -> Authorized domains** - add
-   `stock-newsupdater.web.app`, otherwise Google sign-in fails with
+   `your-site-name.web.app`, otherwise Google sign-in fails with
    `auth/unauthorized-domain` on the new address.
-2. Set that address as `web_url` (panel -> **Configuration**, or the first key
-   of `config_local.json`) so the digest's "Read them all" link points at it.
+2. Set that address as `web_url` (panel -> **Configuration**, or in
+   `config_local.json`) so the digest's "Read them all" link points at it.
 
 The old `<project-id>.web.app` address keeps working: it reads the same database.
 
 ### Step 8 — Open it
 
-Go to `https://YOUR-PROJECT-ID.web.app`, click **Sign in with Google**, and
-the archive loads. Bookmark it on your phone's home screen.
+Go to `https://YOUR-PROJECT-ID.web.app` (or your custom site URL), click
+**Sign in with Google**, and the archive loads. Bookmark it on your phone's
+home screen.
 
-### Step 9 — Decide WHO can read it (do this before sharing the URL)
+### Step 9 — Updating WHO can read it later
 
-`firestore.rules` no longer accepts "any signed-in Google account". Reads are
-gated by an **email allowlist** published into the `meta/status` document:
+Reads are gated by the **email allowlist** published into `meta/status`:
 
-1. Panel → **Configuration** → **Hosted page access** → enter your Google
-   email(s), comma separated, then **Upload config to server**.
-2. On the VM, run the sync so the allowlist reaches Firestore:
+1. Panel → **Configuration** → **Hosted page access** → add/remove Google
+   email(s), then **Upload config to server**.
+2. On the VM, re-run the sync so the updated allowlist reaches Firestore:
    `python3 news_web.py --sync-firebase --project=YOUR-PROJECT-ID`
-3. Only then deploy the rules: `firebase deploy --only firestore:rules`.
+3. Re-deploy rules only if you edited `firestore.rules` itself:
+   `firebase deploy --only firestore:rules`.
 
-**Order matters.** If you deploy the rules before the allowlist exists, the page
-is readable by nobody (fail closed) — that is deliberate. To recover, run the
-sync again, or add your email and repeat steps 1–3.
-
-An empty allowlist means **nobody** can read the archive. The VM keeps syncing
-regardless: its service-account token bypasses security rules by design.
+**Order matters.** If `meta/status.allowed_emails` is empty when rules are
+deployed, the page is readable by nobody (fail closed) — that is deliberate.
+The VM keeps syncing regardless: its service-account token bypasses security
+rules by design.
 
 ### Keeping it fed (optional, after the first deploy works)
 
@@ -287,26 +293,19 @@ separate from the news cron jobs — a failure here must never affect your diges
 
 ```bash
 crontab -e
-# 15 minutes after each news run, in BOTH seasons (the out-of-season line is a
-# no-op because the news run it follows did nothing). There are THREE news runs
-# now (00:00 / 09:15 / 17:00 ET), so the sync needs a line per run per season.
-# This replaces the earlier two-line version, which was NOT DST-aware and
-# INVERTED in winter: in EST 13:30/21:15 UTC are 08:30/16:15 ET, i.e. BEFORE the
-# news runs, so the archive always mirrored the previous run and the last run of
-# the day only appeared the next morning - the page the digest links to was
-# missing exactly the items in the digest.
+# 15–30 minutes after each of the TWO weekday news runs (00:00 and 09:15 ET),
+# in BOTH seasons (the out-of-season line is nearly free because the manifest
+# skips unchanged rows).
 30 04 * * 1-5 cd $HOME && /usr/bin/python3 news_web.py --sync-firebase --project=YOUR-PROJECT-ID >> news_web.log 2>&1
 30 05 * * 1-5 cd $HOME && /usr/bin/python3 news_web.py --sync-firebase --project=YOUR-PROJECT-ID >> news_web.log 2>&1
 30 13 * * 1-5 cd $HOME && /usr/bin/python3 news_web.py --sync-firebase --project=YOUR-PROJECT-ID >> news_web.log 2>&1
 30 14 * * 1-5 cd $HOME && /usr/bin/python3 news_web.py --sync-firebase --project=YOUR-PROJECT-ID >> news_web.log 2>&1
-15 21 * * 1-5 cd $HOME && /usr/bin/python3 news_web.py --sync-firebase --project=YOUR-PROJECT-ID >> news_web.log 2>&1
-15 22 * * 1-5 cd $HOME && /usr/bin/python3 news_web.py --sync-firebase --project=YOUR-PROJECT-ID >> news_web.log 2>&1
 ```
 
-**Six lines** (the 00:00, 09:15 and 17:00 ET runs, in both EDT and EST). The sync has
-no schedule guard of its own, so it simply follows whichever news run actually
-happened; a redundant sync is nearly free because the manifest means unchanged
-rows are never rewritten.
+**Four lines** (matching the 00:00 and 09:15 ET news runs in both EDT and EST).
+The sync has no schedule guard of its own, so it simply follows whichever news
+run actually happened; a redundant sync is nearly free because the manifest
+means unchanged rows are never rewritten.
 
 ### If something goes wrong
 
@@ -445,8 +444,9 @@ DevTools protocol. Use that instead.
 
 ## Security notes
 
-- The rules are **default-deny**: `news` and `meta` are readable when signed in,
-  nothing else is reachable, and no client can ever write.
+- The rules are **default-deny**: `news` and `meta` are readable only by
+  signed-in Google accounts on `meta/status.allowed_emails`, nothing else is
+  reachable, and no client can ever write.
 - The VM writes with an IAM service-account token, which bypasses rules by
   design. Note that this project's VM service account holds the GCP default
   `roles/editor`, which is broader than this job needs — narrowing it to

@@ -101,7 +101,7 @@ check("the user's own note is honoured",
            "portfolio_note": "US-listed Chinese consumer lending"}))
 
 print("\n=== F1: the paid English search is not locked inside the Chinese block ===")
-src = open("news_updater.py", encoding="utf-8").read().splitlines()
+src = open(os.path.join(ROOT, "pnu", "pipeline.py"), encoding="utf-8").read().splitlines()
 ind = {}
 for i, line in enumerate(src):
     if 'if src_on("tavily")' in line:
@@ -111,7 +111,8 @@ for i, line in enumerate(src):
     if line.strip() == "if zh_terms:":
         ind["zh"] = len(line) - len(line.lstrip())
 check("the Tavily block sits OUTSIDE the 'if zh_terms:' block",
-      ind.get("tavily") == ind.get("site") and ind.get("tavily", 0) <= ind.get("zh", 99),
+      all(k in ind for k in ("tavily", "site", "zh"))
+      and ind["tavily"] == ind["site"] and ind["tavily"] <= ind["zh"],
       ind)
 
 print("\n=== F5: a crashed run's staged items are recovered at once ===")

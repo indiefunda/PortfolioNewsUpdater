@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import urllib.request
 import webbrowser
@@ -125,7 +126,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path in ("/", "/index.html"):
             self._send_html(config_store.load_panel_html())
         elif parsed.path == "/api/ping":
-            self._send_json({"ok": True, "app": "portfolio-news-updater"})
+            self._send_json({"ok": True, "app": "portfolio-news-updater",
+                             "panel_version": 2, "pnu_deploy": True})
         elif parsed.path == "/api/config":
             secrets = config_store.load_secrets()
             masked: dict[str, str] = {}
@@ -326,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             ok, out, err = self._deploy_to_vm(project)
             self._send_json({
                 "ok": ok,
-                "error": (err or "") if not ok else "",
+                "error": "" if ok else (err or out).strip()[-500:],
                 "output": f"VM already exists (status: {existing}).\n" + out + err,
             })
             return
@@ -387,7 +389,9 @@ class Handler(BaseHTTPRequestHandler):
         # `pnu.old`) so `news_updater.py` is never present on the VM without a
         # matching `pnu/` directory if cron fires mid-deploy or SCP fails.
         pnu_dir = os.path.join(config_store.BASE_DIR, "pnu")
-        if os.path.isdir(pnu_dir):
+        if not os.path.isdir(pnu_dir):
+            return False, "", "Local pnu/ package directory is missing - refusing to deploy."
+        if True:
             import tarfile
             import tempfile as _tf
             tar_path: str | None = None
@@ -827,7 +831,17 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_run_now(snapshot="snapshot=1" in parsed.query)
             return
         if parsed.path == "/api/create_vm":
-            self._handle_create_vm()
+            if not config_store.CONFIG_LOCK.acquire(blocking=False):
+                self._send_json(
+                    {"ok": False, "error":
+                     "Another deploy/upload is already running - wait for it to finish."},
+                    409,
+                )
+                return
+            try:
+                self._handle_create_vm()
+            finally:
+                config_store.CONFIG_LOCK.release()
             return
         if parsed.path == "/api/purge_junk":
             self._handle_purge_junk()
@@ -1015,13 +1029,23 @@ def main() -> None:
     server: ThreadingHTTPServer | None = None
     port = config_store.PORT
 
-    def panel_already_running(p: int) -> bool:
+    def probe_panel(p: int) -> str:
+        """Return 'current', 'stale', or '' for a panel listening on port `p`."""
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"http://127.0.0.1:{p}/api/ping", timeout=3) as resp:
-                return b"portfolio-news-updater" in resp.read(200)
+                raw = resp.read(512)
+            if b"portfolio-news-updater" not in raw:
+                return ""
+            try:
+                info = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(info, dict) and info.get("pnu_deploy") is True:
+                    return "current"
+            except Exception:
+                pass
+            return "stale"
         except Exception:
-            return False
+            return ""
 
     def write_panel_url(u: str) -> None:
         try:
@@ -1032,7 +1056,18 @@ def main() -> None:
             pass
 
     for candidate in (config_store.PORT, 8002, 8003):
-        if panel_already_running(candidate):
+        state_p = probe_panel(candidate)
+        if state_p == "stale":
+            url = f"http://localhost:{candidate}"
+            print("=" * 64)
+            print(f" An OLDER panel is still running on {url}")
+            print(" It predates the modular pnu/ deploy and MUST NOT be reused")
+            print(" (uploading from it would break news_updater.py on the VM).")
+            print(" Close the old panel window (or: taskkill /F /IM python.exe)")
+            print(" and run start_cloud.bat again.")
+            print("=" * 64)
+            sys.exit(1)
+        if state_p == "current":
             url = f"http://localhost:{candidate}"
             write_panel_url(url)
             print("=" * 56)
@@ -1047,7 +1082,7 @@ def main() -> None:
             port = candidate
             break
         except OSError as exc:
-            if panel_already_running(candidate):
+            if probe_panel(candidate):
                 url = f"http://localhost:{candidate}"
                 write_panel_url(url)
                 print("=" * 56)

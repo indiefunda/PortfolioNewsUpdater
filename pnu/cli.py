@@ -123,6 +123,9 @@ def _dispatch_cli() -> None:
                 if len(parts) == 2 and parts[1].strip():
                     ticker_arg = parts[1].strip().upper()
         if state.NO_WRITE:
+            if not os.path.exists(state.DB_FILE):
+                print("  [purge-dups] no database yet - nothing to do.")
+                sys.exit(0)
             scan = _readonly_db()
             removed, groups = purge_duplicates(scan, ticker=ticker_arg, dry_run=True)
             scan.close()
@@ -143,9 +146,12 @@ def _dispatch_cli() -> None:
         config = load_config()
         tickers = [t.strip().upper() for t in config.get("tickers", []) if t.strip()]
         dry = "--dry-run" in sys.argv or state.NO_WRITE
-        conn = _readonly_db() if dry else _db()
-        removed = prune_unconfigured_tickers(conn, tickers, dry_run=dry)
-        conn.close()
+        if dry and not os.path.exists(state.DB_FILE):
+            removed = {}
+        else:
+            conn = _readonly_db() if dry else _db()
+            removed = prune_unconfigured_tickers(conn, tickers, dry_run=dry)
+            conn.close()
         stale_lookup = prune_unconfigured_lookup(tickers, dry_run=dry)
         if not removed and not stale_lookup:
             print("  [purge] every stored row belongs to a configured ticker - "
@@ -180,7 +186,7 @@ def _dispatch_cli() -> None:
         #   2. MACRO rows that no longer pass the macro/sector gate
         #   3. claim-farming / quote-page filler (JUNK_CONTENT_PATTERNS)
         #   4. per-ticker rows the CURRENT relevance gate rejects
-        threshold, preview = 2, False
+        threshold, preview = 2, ("--dry-run" in sys.argv)
         for a in sys.argv:
             if a.startswith("--purge-junk"):
                 parts = a.split("=", 1)
@@ -190,6 +196,9 @@ def _dispatch_cli() -> None:
                     preview = True
         if state.NO_WRITE and not preview:
             print("  [purge] --no-write set - nothing deleted.")
+            sys.exit(0)
+        if preview and not os.path.exists(state.DB_FILE):
+            print("  [purge] no database yet - nothing to do.")
             sys.exit(0)
         conn = _readonly_db() if preview else _db()
         rules: dict[str, set[Any]] = {"low_score": set(), "off_topic_macro": set(),
@@ -277,6 +286,9 @@ def _dispatch_cli() -> None:
                     ticker_arg = parts[1].strip().upper()
         dry = "--dry-run" in sys.argv or state.NO_WRITE
         config, secrets = load_config(), load_secrets()
+        if dry and not os.path.exists(state.DB_FILE):
+            print("  [regroup] no database yet - nothing to do.")
+            sys.exit(0)
         conn = _readonly_db() if dry else _db()
         groups, victims, err = regroup_events(conn, ticker=ticker_arg, dry_run=True,
                                               config=config, secrets=secrets)
@@ -440,7 +452,7 @@ def _dispatch_cli() -> None:
                          ensure_ascii=False))
         sys.exit(0)
 
-    if any(a == "--translate" or a.startswith("--translate") for a in sys.argv):
+    if any(a in ("--translate", "--translate-pushed") or a.startswith("--translate=") for a in sys.argv):
         limit, ticker_arg, pushed_only = 200, None, False
         for a in sys.argv:
             if a.startswith("--translate="):

@@ -265,11 +265,13 @@ async function authGoogle(){
   let d;
   try { d = await api('/api/auth', {}); }
   catch(e){ showMsg('❌ '+errText(e, 'Could not start login'), 'err'); return; }
-  if(d.authed){ showMsg('✅ Already connected'+(d.account?' as '+d.account:''),'ok'); refreshStatus().catch(()=>{}); return; }
   if(d.url){
     $('authUrl').value = d.url;
     $('authFlow').style.display = 'block';
     showMsg('Open the URL below, then paste the code Google gives you.','ok');
+  } else if(d.authed){
+    showMsg('✅ Already connected'+(d.account?' as '+d.account:''),'ok');
+    refreshStatus().catch(()=>{});
   } else {
     showMsg('❌ Could not start the login'+(d.output?': '+d.output.slice(0,160):''),'err');
   }
@@ -288,10 +290,13 @@ async function submitAuthCode(){
 }
 
 async function createVM(){
+  const btn = $('createVmBtn');
+  if (btn) btn.disabled = true;
   showMsg('Creating/updating your free server...','ok');
   let d;
   try { d = await api('/api/create_vm', {}); }
   catch(e){ d = { ok:false, error:errText(e, 'create VM failed'), output:'' }; }
+  finally { if (btn) btn.disabled = false; }
   $('log').textContent = d.output || d.error || '';
   showMsg(d.ok ? '✅ Server ready!' : '❌ '+(d.error||'create VM failed'), d.ok?'ok':'err');
   refreshStatus().catch(()=>{}); }

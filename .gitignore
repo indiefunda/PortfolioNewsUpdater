@@ -49,11 +49,12 @@ _test_ai.py
 # debugging). These were accidentally committed once - a dump of the real
 # archive - so the patterns are pinned here rather than relying on remembering
 # to delete them before `git add`.
-_*.py
-_*.json
-_*.db
-_*.db-shm
-_*.db-wal
+/_*.py
+/_*.json
+/_*.db
+/_*.db-shm
+/_*.db-wal
+!__init__.py
 !/.gitignore
 
 # Local audit workspace.

@@ -34,8 +34,13 @@ DB_FILE: str = os.path.join(BASE_DIR, "news.db")
 # ledger and its repeat state are never disturbed.
 for _dbarg in sys.argv:
     if _dbarg.startswith("--db="):
-        DB_FILE = os.path.abspath(_dbarg.split("=", 1)[1].strip())
+        _dbval = _dbarg.split("=", 1)[1].strip()
+        if _dbval:
+            DB_FILE = os.path.abspath(_dbval)
         break
+del _dbarg
+if "_dbval" in globals():
+    del _dbval
 
 RUN_HISTORY_FILE: str = os.path.join(BASE_DIR, "news_run_history.json")
 TAVILY_USAGE_FILE: str = os.path.join(BASE_DIR, "tavily_usage.json")

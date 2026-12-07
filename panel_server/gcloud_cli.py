@@ -66,7 +66,7 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
 def run_gcloud(
     args: list[str],
     timeout: int = 120,
-    stdin_devnull: bool = False,
+    stdin_devnull: bool = True,
     input_text: str | None = None,
 ) -> tuple[bool, str, str]:
     """Run gcloud and capture (ok, stdout, stderr), bounded by `timeout`."""

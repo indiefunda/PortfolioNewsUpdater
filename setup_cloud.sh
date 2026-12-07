@@ -68,6 +68,7 @@ sudo apt-get update -y || true
 # need the IANA timezone database through zoneinfo. Debian 12 happens to ship
 # it, but relying on that is fragile.
 sudo apt-get install -y python3 python3-pip cron tzdata || true
+PYTHON="$(command -v python3)"
 sudo systemctl enable cron 2>/dev/null || true
 sudo systemctl start cron 2>/dev/null || true
 echo "  cron daemon: $(systemctl is-active cron 2>/dev/null || echo 'not running')"
@@ -212,9 +213,9 @@ rm -f "$TMPCRON"
 # no explanation). logrotate keeps the last few weeks and truncates in place, so
 # the running cron keeps appending to the same inode.
 if command -v logrotate >/dev/null 2>&1 || sudo test -d /etc/logrotate.d; then
-  sudo tee /etc/logrotate.d/news-updater >/dev/null <<'LOGROTATE'
+  sudo tee /etc/logrotate.d/news-updater >/dev/null <<LOGROTATE
 # PortfolioNewsUpdater: keep the run logs bounded (installed by setup_cloud.sh).
-/home/*/news_updater.log /home/*/news_web.log {
+$PROJECT_DIR/news_updater.log $PROJECT_DIR/news_web.log {
     weekly
     rotate 4
     size 5M
@@ -256,15 +257,16 @@ fi
 # it has --snapshot so it always delivers something instead of silently eating
 # the window.
 echo "  Verifying the updater imports cleanly (no pipeline run, no state written)..."
-if python3 -c "import importlib.util,sys; s=importlib.util.spec_from_file_location('nu','$MONITOR'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)" 2>/tmp/news_import_err; then
+IMPORT_ERR_FILE="$("$MKTEMP")"
+if "${PYTHON:-python3}" -c "import importlib.util,sys; s=importlib.util.spec_from_file_location('nu',sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)" "$MONITOR" 2>"$IMPORT_ERR_FILE"; then
   echo "  ✅ news_updater.py imports cleanly (deps present, no syntax errors)."
 else
   echo "  ⚠️  news_updater.py failed to import:"
-  sed 's/^/      /' /tmp/news_import_err | tail -5
+  sed 's/^/      /' "$IMPORT_ERR_FILE" | tail -5
   echo "      Fix the import error above - cron runs will fail the same way."
   IMPORT_FAILED=1
 fi
-rm -f /tmp/news_import_err
+rm -f "$IMPORT_ERR_FILE"
 
 echo ""
 echo "=============================================="

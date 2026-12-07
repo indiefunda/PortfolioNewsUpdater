@@ -1,0 +1,1 @@
+"""PortfolioNewsUpdater core package."""

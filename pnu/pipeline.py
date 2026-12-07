@@ -1031,6 +1031,18 @@ def main():
     # without sending anything, permanently swallowing that window of news.
     # "Dry" must mean "changes nothing", so it now does.
     state.NO_WRITE = ("--no-write" in sys.argv) or ("--dry-run" in sys.argv)
+    state.BACKFILL_HOURS = 0.0
+    state._DEEPSEEK_EXHAUSTED = False
+    state._CHEAP_CAP_WARNED = False
+    state._PAGE_DATE_USED = 0
+    state._GOOGLE_COOLDOWN_UNTIL = 0.0
+
+    for _dbarg in sys.argv:
+        if _dbarg.startswith("--db="):
+            _dbval = _dbarg.split("=", 1)[1].strip()
+            if _dbval:
+                state.DB_FILE = os.path.abspath(_dbval)
+            break
 
     # --lookback-hours=N (see BACKFILL_HOURS): read the last N hours from every
     # source instead of the per-source delta. Used to test what the reader
