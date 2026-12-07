@@ -216,13 +216,14 @@ with tempfile.TemporaryDirectory() as td:
 
 # M10, M11, M12, M13 source & CLI checks
 nu_src = open(os.path.join(ROOT, "news_updater.py"), encoding="utf-8").read()
+pipeline_src = open(os.path.join(ROOT, "pnu", "pipeline.py"), encoding="utf-8").read()
 check("M10: stored_count subtracts this run's pushed items",
-      "stored_count = max(0, unpushed_this_run - pushed_this_run)" in nu_src)
+      "stored_count = max(0, unpushed_this_run - pushed_this_run)" in pipeline_src)
 check("M11: traceback.print_exc() guarded in __main__",
       "try:\n            traceback.print_exc()\n        except Exception:" in nu_src)
 check("M13: company rss_feeds handles null and routes through fetch_source",
-      'feeds = (config.get("rss_feeds") or {}).get(ticker) or []' in nu_src
-      and 'fetch_source(\n                "RSS",' in nu_src)
+      'feeds = (config.get("rss_feeds") or {}).get(ticker) or []' in pipeline_src
+      and 'fetch_source(\n                "RSS",' in pipeline_src)
 
 # M12: --purge-macro-noise --dry-run and --translate --dry-run exit cleanly with JSON
 p_pmn = subprocess.run([sys.executable, os.path.join(ROOT, "news_updater.py"),

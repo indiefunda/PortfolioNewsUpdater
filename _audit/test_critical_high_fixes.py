@@ -229,8 +229,9 @@ try:
     check("H3: send_telegram refuses under NO_WRITE=True", ok_tg is False)
 finally:
     nu.NO_WRITE = prev_nw
+pipeline_src = open(os.path.join(ROOT, "pnu", "pipeline.py"), encoding="utf-8").read()
 check("H3: dry_run includes NO_WRITE in main()",
-      'dry_run = ("--dry-run" in sys.argv) or NO_WRITE' in nu_src)
+      'dry_run = ("--dry-run" in sys.argv) or state.NO_WRITE' in pipeline_src)
 
 # H4: --dump-news=TICKER matches prefix and does not run live pipeline
 p_h4 = subprocess.run(

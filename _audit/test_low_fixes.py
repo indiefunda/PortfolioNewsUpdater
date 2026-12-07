@@ -110,11 +110,11 @@ check("L3: build_quiet_heartbeat shows 00:00 / 09:15 ET",
       "00:00 / 09:15 ET" in hb and "17:00 ET" not in hb, hb)
 
 # L4 & L5: parenthesized OR before when:14d & empty EXA guard
-nu_src = open(os.path.join(ROOT, "news_updater.py"), encoding="utf-8").read()
+pipeline_src = open(os.path.join(ROOT, "pnu", "pipeline.py"), encoding="utf-8").read()
 check("L4: GoogleNews EN query parenthesizes multi-part OR before when:14d",
-      'en_query = (f"({en_terms_q}) when:14d" if len(parts) > 1' in nu_src)
+      'en_query = (f"({en_terms_q}) when:14d" if len(parts) > 1' in pipeline_src)
 check("L5: per-ticker EXA search guards against empty exa_query",
-      'exa_query = " ".join(zh_terms[:2] + en_terms[:1]).strip()\n                if exa_query:' in nu_src)
+      'exa_query = " ".join(zh_terms[:2] + en_terms[:1]).strip()\n                if exa_query:' in pipeline_src)
 
 # L6: adhoc_analyze sorts tied-importance articles newest-first (undated last)
 with patch.object(nu, "ai_analyze", side_effect=lambda items, *a, **k: items):

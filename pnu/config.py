@@ -332,3 +332,38 @@ def is_junk_content(text: Any) -> bool:
 PUSH_REPEAT_HISTORY = 160
 PUSH_REPEAT_JACCARD = 0.62
 EVENT_REPEAT_WINDOW_DAYS = 7
+
+# US class-share / rights symbol pattern (rejects non-US suffixes like VOD.L).
+US_SYMBOL_RE = re.compile(r"^[A-Z]{1,5}$|^[A-Z]{1,5}\.(?:A|B|C|U|WS|RT|PR)$")
+
+# Built-in HK listing codes for major dual-listed Chinese fintech ADRs.
+KNOWN_HK_CODES: dict[str, str] = {
+    "QFIN": "03660",
+    "LU": "06623",
+    "BABA": "09988",
+    "JD": "09618",
+    "BIDU": "09888",
+    "NTES": "09999",
+    "NIO": "09866",
+    "XPEV": "09868",
+    "LI": "02015",
+    "TME": "01698",
+    "BILI": "09626",
+    "ZTO": "02057",
+    "YUMC": "09987",
+    "TCOM": "09961",
+    "HTHT": "01179",
+    "WB": "09898",
+    "BZ": "02076",
+    "BEKE": "02423",
+    "MNSO": "09896",
+    "GDS": "09698",
+    "ZLAB": "09688",
+    "BGNE": "06160",
+}
+
+WIRE_HEADERS: dict[str, str] = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"),
+    "Accept": "application/json, text/plain, */*",
+}

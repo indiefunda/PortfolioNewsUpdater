@@ -12,7 +12,12 @@ import sys
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 B = ROOT
+import glob
 nu_src = io.open(os.path.join(B, "news_updater.py"), encoding="utf-8").read()
+pnu_src = "\n".join(
+    io.open(p, encoding="utf-8").read()
+    for p in sorted(glob.glob(os.path.join(B, "pnu", "**", "*.py"), recursive=True))
+) + "\n" + nu_src
 cm_src = io.open(os.path.join(B, "cloud_manager.py"), encoding="utf-8").read()
 sh_src = io.open(os.path.join(B, "setup_cloud.sh"), encoding="utf-8").read()
 readme = io.open(os.path.join(B, "README.md"), encoding="utf-8").read()
@@ -47,10 +52,10 @@ check("exa_per_ticker knob documented", "exa_per_ticker" in guide)
 
 # 4. dry-run semantics
 check("dry-run implies no-write",
-      'NO_WRITE = ("--no-write" in sys.argv) or ("--dry-run" in sys.argv)' in nu_src)
+      'state.NO_WRITE = ("--no-write" in sys.argv) or ("--dry-run" in sys.argv)' in pnu_src)
 check("paid calls refused under no-write",
-      nu_src.count("if NO_WRITE:") >= 2
-      and "no credits used" in nu_src)
+      pnu_src.count("if state.NO_WRITE:") >= 2
+      and "no credits used" in pnu_src)
 check("docs describe dry-run as no paid calls",
       "no paid calls" in guide and "no paid calls" in readme)
 check("docs no longer claim dry-run only suppresses telegram",
@@ -58,8 +63,8 @@ check("docs no longer claim dry-run only suppresses telegram",
 
 # 5. AI history source
 check("AI history reads pushed_stories",
-      "FROM pushed_stories" in nu_src and "def get_recent_pushed_titles" in nu_src)
-check("dead get_recent_seen_titles removed", "def get_recent_seen_titles" not in nu_src)
+      "FROM pushed_stories" in pnu_src and "def get_recent_pushed_titles" in pnu_src)
+check("dead get_recent_seen_titles removed", "def get_recent_seen_titles" not in pnu_src)
 check("docs describe pushed_stories as the history",
       "pushed_stories` ledger" in guide)
 

@@ -247,3 +247,24 @@ def stale_fiscal_period(
         return False
     # Judge comparative headlines ("Q3 2026 vs FY2025") by the NEWEST period named.
     return (now_dt - max(end_dates)).days > limit
+
+
+def _date_from_url(url: Any) -> str:
+    """
+    Pull a filing date out of a URL.
+
+    HKEXnews document URLs carry it (`/2026/0727/2026072700039.pdf`) and so do
+    Stockstar announcement ids (`AN2026101600036209`). The API often returns
+    `date: null` for PDFs, and without a date the freshness gate would drop
+    them.
+    """
+    text = str(url or "")
+    m = re.search(r"/(20\d{2})/(\d{2})(\d{2})/", text)
+    if not m:
+        # Stockstar: AN2026101600036209 (date + sequence, no separator).
+        m = re.search(r"AN(20\d{2})(\d{2})(\d{2})", text)
+    if not m:
+        m = re.search(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)", text)
+    if m and 1 <= int(m.group(2)) <= 12 and 1 <= int(m.group(3)) <= 31:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return ""

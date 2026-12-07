@@ -297,7 +297,11 @@ check("the URL date is used", hk_items and hk_items[0]["date"] == "2026-10-16",
 
 print()
 print("=== wiring ===")
-src = open(os.path.join(ROOT, "news_updater.py"), encoding="utf-8").read()
+import glob as _glob
+src = "\n".join(
+    open(p, encoding="utf-8").read()
+    for p in sorted(_glob.glob(os.path.join(ROOT, "pnu", "**", "*.py"), recursive=True))
+)
 check("daily loop calls DeepSeekSearch", '"DeepSeekSearch"' in src)
 check("corporate-action source is wired", '"DeepSeekCorp"' in src)
 check("HK source is wired", '"DeepSeekHK"' in src)

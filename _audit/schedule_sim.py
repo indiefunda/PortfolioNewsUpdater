@@ -11,7 +11,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "news_updater.py"
+SRC = ROOT / "pnu" / "pipeline.py"
 SH = ROOT / "setup_cloud.sh"
 E = ZoneInfo("America/New_York")
 U = ZoneInfo("UTC")
