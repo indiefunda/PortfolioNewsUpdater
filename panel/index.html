@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PortfolioNewsUpdater — Cloud</title>
+<style>
+/*__PANEL_CSS__*/
+</style>
+</head>
+<body>
+  <h1>📰 PortfolioNewsUpdater — Cloud</h1>
+  <div class="row" style="margin:4px 0 8px">
+    <button class="btn-ok" id="webAppBtn" onclick="openWebApp()">🌐 Open news web app</button>
+    <button class="btn-ghost" onclick="copyWebUrl()">📋 Copy link</button>
+    <span class="status" id="webAppUrl" style="margin-bottom:0;flex:1">—</span>
+  </div>
+  <div class="sub">Searches SEC EDGAR (exact timestamps + 6-K/8-K exhibits), HKEX official filings, Chinese news (乐信/分期乐… via Google News zh, Eastmoney 股吧 &amp; 7x24 wires, DeepSeek Search, Tavily, official websites), and English ticker feeds (Yahoo Finance, Seeking Alpha, Substack, Google News, RSS) — entity-verifies, translates &amp; scores everything with AI, and pushes the top items to Telegram. Runs twice a day Mon–Fri at 00:00 ET (China morning) &amp; 09:15 ET (pre-open), auto-adjusted for DST.</div>
+  <div class="tabs" id="tabbar">
+    <button class="tab" data-tab="scan" onclick="showTab('scan')">🔎 Deep search</button>
+    <button class="tab" data-tab="setup" onclick="showTab('setup')">⚙️ Setup &amp; schedule</button>
+    <button class="tab" data-tab="news" onclick="showTab('news')">📰 News &amp; data</button>
+    <button class="tab" data-tab="config" onclick="showTab('config')">🧩 Configuration</button>
+  </div>
+
+  <div class="msg" id="msg"></div>
+
+  <div class="tabpane" id="pane-scan" style="display:none">
+  <div class="card">
+    <h2>🔎 Deep search — any ticker, one-off (nothing is saved)</h2>
+    <div class="row" style="margin-bottom:8px">
+      <input id="adhocTicker" placeholder="Ticker (e.g. BABA, PDD, FUTU…)" style="width:180px;text-transform:uppercase">
+      <select id="adhocDays" style="width:170px">
+        <option value="30">Last 1 month</option>
+        <option value="75" selected>Last 2.5 months</option>
+        <option value="120">Last 4 months</option>
+        <option value="180">Last 6 months</option>
+      </select>
+      <button class="btn-ok" onclick="adhocScan()">🔎 Deep search now</button>
+    </div>
+    <div class="status" id="adhocStatus">Discover a company's brands, deep-search the recent past, score each article, and summarise the overall sentiment. Read-only: no database, no saved profile, no Telegram.</div>
+    <div id="adhocResult"></div>
+  </div>
+
+  </div><!-- /pane -->
+  <div class="tabpane" id="pane-setup" style="display:none">
+  <div class="card">
+    <h2>1. Connect to Google</h2>
+    <div class="status" id="authStatus">Checking...</div>
+    <button class="btn-ghost" onclick="authGoogle()">🔑 Authenticate to Google</button>
+    <div id="authFlow" style="display:none;margin-top:10px">
+      <div class="hint">1. Open this URL if your browser did not open it:</div>
+      <input id="authUrl" readonly style="width:100%;font-size:11px;font-family:monospace">
+      <div class="row" style="margin-top:8px">
+        <input id="authCode" placeholder="2. Paste the verification code Google shows you" style="flex:1">
+        <button class="btn-ok" onclick="submitAuthCode()">✔ Finish login</button>
+      </div>
+    </div>
+    <div class="hint">Google asks you to copy a code back here. Nothing to type if the browser opened it and you already authorized.</div>
+  </div>
+
+  <div class="card">
+    <h2>2. Your server</h2>
+    <div class="status" id="vmStatus">—</div>
+    <button class="btn-ok" onclick="createVM()">🖥️ Create/update free server</button>
+    <button class="btn-ghost" onclick="refreshStatus()">↻ Refresh</button>
+    <div class="hint">Uses the same free e2-micro VM as your price monitor.</div>
+  </div>
+
+  </div><!-- /pane -->
+  <div class="tabpane" id="pane-config" style="display:none">
+  <div class="card">
+    <h2>3. Configuration</h2>
+    <label>Stocks</label>
+    <div class="row" id="chips"></div>
+    <div class="row" style="margin-top:8px">
+      <input id="tickerInput" placeholder="e.g. HUIZ, AAPL" style="flex:1">
+      <button class="btn-ghost" onclick="addTicker()">Add</button>
+    </div>
+    <label>AI provider</label>
+    <select id="aiProvider" onchange="aiProviderChanged()">
+      <option value="deepseek">DeepSeek (cheap, reliable)</option>
+      <option value="gemini">Gemini (free tier — $0)</option>
+      <option value="openai">OpenAI</option>
+    </select>
+    <label>AI model</label>
+    <input id="aiModel" type="text" placeholder="deepseek-v4-flash">
+    <label>AI base URL</label>
+    <input id="aiBase" type="text" placeholder="https://api.deepseek.com">
+    <label>Telegram bot token</label>
+    <input id="token" type="text" placeholder="123456789:AAH...">
+    <label>Telegram chat id</label>
+    <input id="chatid" type="text" placeholder="e.g. 123456789">
+    <label>AI API key (DeepSeek / Gemini)</label>
+    <input id="aikey" type="password" placeholder="paste your key">
+    <label>Tavily API key (free: 1,000 news searches/month)</label>
+    <input id="tavilyKey" type="password" placeholder="paste your free Tavily key (optional)">
+    <label>EXA AI key (free: ~1,000 semantic searches/month)</label>
+    <input id="exaKey" type="password" placeholder="paste your free EXA key (optional)">
+    <label>DeepSeek Search key (optional — reuses the AI key when the provider is DeepSeek)</label>
+    <input id="dsKey" type="password" placeholder="only needed if your AI provider is Gemini/OpenAI">
+    <div class="row">
+      <div class="status" id="tavilyUsage" style="flex:1;margin-bottom:0">Search budget — Tavily | EXA | DeepSeek: —</div>
+      <button class="btn-ghost" onclick="reload('usage', loadUsage)" style="margin-top:0">↻ Check</button>
+    </div>
+    <label>Chinese names &amp; subsidiaries — ticker_meta (this is where the Chinese edge comes from)</label>
+    <div class="row" style="margin-bottom:6px">
+      <input id="metaTicker" placeholder="Ticker (e.g. CAAS)" style="width:120px;text-transform:uppercase">
+      <button class="btn-ghost" onclick="fillMetaEditor($('metaTicker').value.trim().toUpperCase())">👁 Show what this ticker searches</button>
+      <button class="btn-ok" onclick="applyMetaEdit()">✔ Apply to JSON below</button>
+    </div>
+    <div class="status" id="metaEditStatus">Pick a ticker to see the company names and subsidiaries the app really searches — including everything auto-discovery found. Edit the lines and press Apply.</div>
+    <textarea id="metaEdit" rows="6" style="width:100%;padding:12px;border-radius:8px;border:1px solid var(--border);background:#12151c;color:var(--text);font-family:monospace;font-size:12px;"></textarea>
+    <textarea id="tickerMeta" rows="8" style="width:100%;padding:12px;border-radius:8px;border:1px solid var(--border);background:#12151c;color:var(--text);font-family:monospace;font-size:13px;" placeholder='{"LX":{"name_zh":"乐信","name_en":"LexinFintech","aliases_zh":["乐信集团"],"subsidiaries_zh":["分期乐","桔子理财"]}}'></textarea>
+    <div class="hint">Per ticker: Chinese name + aliases + subsidiary brands (e.g. LX → 分期乐). Used to search Google News zh-CN, Eastmoney, Baidu and Tavily. The English aliases are what make English coverage work ("Toyota" for Toyota Motor Corporation). Applying this editor makes the list <b>authoritative</b>: what is in the box is what the app uses, so a wrong auto-discovered name can be removed.</div>
+    <div class="row">
+      <div style="flex:1">
+        <label>Push mode</label>
+        <select id="pushMode" onchange="pushModeChanged()">
+          <option value="all">All → push top-N by importance (cap below)</option>
+          <option value="score">Only importance ≥ min score</option>
+        </select>
+      </div>
+      <div style="flex:1">
+        <label id="pushMinScoreLabel">Push min importance (1–10, score mode only)</label>
+        <input id="pushMinScore" type="number" min="1" max="10" value="7">
+      </div>
+    </div>
+    <div class="row">
+      <div style="flex:1">
+        <label>Push floor (both modes, kills ⭐1–4 noise)</label>
+        <input id="pushMinImportance" type="number" min="1" max="10" value="5">
+      </div>
+      <div style="flex:1">
+        <label>Max items per ticker per digest</label>
+        <input id="pushMaxPerTicker" type="number" min="1" value="2">
+      </div>
+    </div>
+    <div class="row">
+      <div style="flex:1">
+        <label>Web view URL (linked from the digest; blank = no link)</label>
+        <input id="webUrl" type="url" placeholder="https://your-project.web.app">
+      </div>
+    </div>
+    <div class="row">
+      <div style="flex:1">
+        <label>Hosted page access — Google emails (comma separated)</label>
+        <input id="webEmails" type="text" placeholder="you@gmail.com">
+      </div>
+    </div>
+    <div class="hint">Only these Google accounts may read the hosted archive once the Firestore rules are deployed (firestore.rules). Leave it empty and the page is readable by nobody — that is the fail-closed default.</div>
+    <div class="row">
+      <div style="flex:1">
+        <label>News retention (days, rolling)</label>
+        <input id="retentionDays" type="number" min="1" value="21">
+      </div>
+      <div style="flex:1">
+        <label>Tavily max searches/day</label>
+        <input id="tavilyDaily" type="number" min="1" value="15">
+      </div>
+    </div>
+    <div class="row">
+      <div style="flex:1">
+        <label>Tavily max searches/month</label>
+        <input id="tavilyMonthly" type="number" min="1" value="850">
+      </div>
+      <div style="flex:1">
+        <label>Tavily skip if free sources found ≥ (items)</label>
+        <input id="tavilyMinFree" type="number" min="0" value="4">
+      </div>
+    </div>
+    <div class="row">
+      <div style="flex:1">
+        <label>DeepSeek Search max/day</label>
+        <input id="deepseekDaily" type="number" min="1" value="100">
+      </div>
+      <div style="flex:1">
+        <label>DeepSeek Search max/month</label>
+        <input id="deepseekMonthly" type="number" min="1" value="2000">
+      </div>
+    </div>
+    <div class="hint">DeepSeek Search is the cheap parallel source ($0.75 / 1,000 <b>successful</b> searches; empty results are free). One query per ticker per run plus the macro query, so the default cap costs well under $1/month. It uses the same DeepSeek key as the AI unless you paste a separate one above.</div>
+    <div class="toggle" style="margin-top:14px">
+      <span>Run the news updater (2x daily)</span>
+      <label class="switch"><input type="checkbox" id="enabledToggle"><span class="slider"></span></label>
+    </div>
+    <button class="btn-primary" id="uploadBtn" onclick="uploadConfig()">🚀 Upload config to server</button>
+    <div class="status" id="uploadStatus">—</div>
+    <div class="row" style="margin-top:8px">
+      <button class="btn-ok" onclick="runNow(false)">▶ Run now (test)</button>
+      <button class="btn-ok" onclick="runNow(true)" title="Real run; if nothing is NEW it sends a 📊 snapshot of the current picture instead of nothing">📊 Run now + snapshot</button>
+    </div>
+    <div class="hint">Both buttons run the REAL updater (fetch + AI + Telegram). If nothing is new since the last run, no digest is sent (dedup) — the snapshot button always delivers the current picture.</div>
+    <div class="hint">Uploading sends your stocks, AI settings and Telegram keys to the server <b>and reinstalls the schedule there</b> (it runs the setup script on the VM), so 2–5 minutes is normal — watch the status line above. You do <b>not</b> need a separate "Create/update free server" step for a config change.</div>
+    <div class="log" id="cfgLog">Command output will appear here.</div>
+  </div>
+
+  </div><!-- /pane -->
+  <div class="tabpane" id="pane-news" style="display:none">
+  <div class="card">
+    <h2>4. Schedule & run history</h2>
+    <div class="status" id="cronStatus">—</div>
+    <div class="row">
+      <button class="btn-ghost" onclick="reload('cron', loadCron)">↻ Check schedule</button>
+      <button class="btn-ok" onclick="runNow(false)">▶ Run now (test)</button>
+      <button class="btn-ok" onclick="runNow(true)" title="Real run; if nothing is NEW it sends a 📊 snapshot of the current picture instead of nothing">📊 Run now + snapshot</button>
+    </div>
+    <div class="hint">Both buttons run the REAL updater (fetch + AI + Telegram). If nothing is new since the last run, no digest is sent (dedup) — the snapshot button always delivers the current picture.</div>
+    <div class="log" id="log">Command output will appear here.</div>
+    <div class="status" id="logStatus">—</div>
+    <div id="logTableWrap"></div>
+  </div>
+
+  <div class="card">
+    <h2>5. Stored news (last ~3 weeks, browsable)</h2>
+    <div class="row" style="margin-bottom:8px">
+      <input id="newsFilter" placeholder="Filter: ticker, category, title, source..." style="flex:1" onkeyup="renderNews()">
+      <button class="btn-ghost" onclick="reload('news', loadNews)">📥 Load stored news</button>
+      <button class="btn-ghost" onclick="translateAll()" title="Fill in English titles for stored items that have none (one batched AI call per ~25 headlines)">🌐 Translate missing</button>
+      <button class="btn-ghost" onclick="purgeJunk()" title="Step 1: delete stored junk - naive/crap rows (never-pushed items scored <= 2), off-topic MACRO rows, claim-farming and quote-page filler, and never-pushed rows the relevance gate now rejects. Step 2: same-story duplicates, showing them before deleting. Rows you were sent are kept, except junk.">🧹 Purge junk &amp; duplicates</button>
+      <button class="btn-ghost" onclick="regroupEvents()" title="One-off: ask the AI which stored rows describe the SAME event and keep one row per event. Use this to tidy rows written before one-row-per-event existed (e.g. one announcement stored from 12 outlets). Shows the plan before deleting; costs one AI call per ticker.">🧠 Collapse same-event rows (AI)</button>
+    </div>
+    <div class="status" id="newsStatus">Click "Load stored news" to fetch from the server.</div>
+    <div class="hint">🇨🇳 marks a Chinese-language item. Click <b>EN</b> on a row to translate that one, or the <b>译</b> link to open the article through Google Translate.</div>
+    <div id="newsTableWrap"></div>
+    <div class="hint">Every item the updater found is stored here for ~3 weeks (rolling cleanup). Only the top-N by AI importance are pushed to Telegram.</div>
+  </div>
+
+  <div class="card">
+    <h2>6. Company lookup (auto-discovered)</h2>
+    <div class="row" style="margin-bottom:8px">
+      <button class="btn-ghost" onclick="reload('lookup', loadLookup)">📖 Load company lookup</button>
+      <button class="btn-ok" onclick="rediscover()">🔍 Re-discover subsidiaries now</button>
+    </div>
+    <div class="status" id="lookupStatus">Shows what the updater knows about each company: Chinese names, aliases, subsidiaries (分期乐, Temu…) and their websites. New tickers are looked up and populated automatically.</div>
+    <textarea id="lookupView" rows="10" readonly style="width:100%;padding:12px;border-radius:8px;border:1px solid var(--border);background:#12151c;color:var(--text);font-family:monospace;font-size:12px;"></textarea>
+    <div class="hint">This grows automatically (monthly re-search per ticker; new subsidiaries are alerted on Telegram). "Re-discover now" forces it immediately — costs ~1–2 Tavily searches + 1 AI call per ticker. To override anything, edit the Chinese names JSON in Step 3 — config overrides always win.</div>
+  </div>
+
+  </div><!-- /pane -->
+<script>
+/*__PANEL_JS__*/
+</script>
+</body>
+</html>

@@ -82,7 +82,7 @@ check("docs state 30/day and 900/month",
 check("push_max_per_ticker default 2 everywhere",
       cmm.DEFAULT_CONFIG["push_max_per_ticker"] == 2
       and ex["push_max_per_ticker"] == 2
-      and 'id="pushMaxPerTicker" type="number" min="1" value="2"' in cm_src)
+      and 'id="pushMaxPerTicker" type="number" min="1" value="2"' in cmm.HTML)
 
 # 7. Deep search documented
 check("GUIDE documents Deep search",

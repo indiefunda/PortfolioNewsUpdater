@@ -17,7 +17,7 @@ import re
 import sys
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-SRC = os.path.join(ROOT, "cloud_manager.py")
+SRC = os.path.join(ROOT, "panel", "index.html")
 src = io.open(SRC, encoding="utf-8").read()
 
 # Find every pane div in the whole file rather than slicing at "HTML = ".

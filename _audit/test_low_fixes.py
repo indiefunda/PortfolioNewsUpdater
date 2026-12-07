@@ -199,14 +199,16 @@ check("L12: fetch_guba returns [] for valid empty board and None for changed lay
 
 print("\n=== Low fixes — cloud_manager, open_web, firestore.rules, open_panel.cmd (L13–L18) ===")
 
-# L13, L14, L15: cloud_manager.py
-cm_src = open(os.path.join(ROOT, "cloud_manager.py"), encoding="utf-8").read()
+# L13, L14, L15: panel_server + panel/panel.js
+http_api_src = open(os.path.join(ROOT, "panel_server", "http_api.py"), encoding="utf-8").read()
+gcloud_cli_src = open(os.path.join(ROOT, "panel_server", "gcloud_cli.py"), encoding="utf-8").read()
+panel_js_src = open(os.path.join(ROOT, "panel", "panel.js"), encoding="utf-8").read()
 check("L13: _deploy_to_vm enforces chmod 600 secrets_local.json and clarifies partial upload failure",
-      "chmod 600 secrets_local.json" in cm_src and "partially copied" in cm_src)
+      "chmod 600 secrets_local.json" in http_api_src and "partially copied" in http_api_src)
 check("L14: showMsg clears previous timeout before setting new one",
-      "clearTimeout(window._msgTimer);" in cm_src)
+      "clearTimeout(window._msgTimer);" in panel_js_src)
 check("L15: panel_already_running uses ProxyHandler({}) and writes panel_url on bind race",
-      "ProxyHandler({})" in cm_src and "GCLOUD_CANDIDATES = [\n    r\"$USERPROFILE" in cm_src)
+      "ProxyHandler({})" in http_api_src and 'GCLOUD_CANDIDATES: list[str] = [\n    r"$USERPROFILE' in gcloud_cli_src)
 with tempfile.TemporaryDirectory() as td:
     prev_cwd = os.getcwd()
     os.chdir(td)
