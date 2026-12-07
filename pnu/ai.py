@@ -245,9 +245,9 @@ def ai_analyze(items: list[dict[str, Any]], config: dict[str, Any], secrets: dic
             seen_h = {t.split("  [", 1)[0].strip().lower() for t in history}
             for t in get_recent_macro_titles(conn, ticker=ticker, days=7,
                                              limit=SEMANTIC_DEDUP_HISTORY):
-                key = t.split("  [", 1)[0].strip().lower()
-                if key and key not in seen_h:
-                    seen_h.add(key)
+                norm_t = t.split("  [", 1)[0].strip().lower()
+                if norm_t and norm_t not in seen_h:
+                    seen_h.add(norm_t)
                     history.append(t)
             history = history[:SEMANTIC_DEDUP_HISTORY + 15]
         hist_lines = [f"- {t}" for t in history]

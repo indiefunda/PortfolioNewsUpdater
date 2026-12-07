@@ -720,6 +720,35 @@ check("H30: _handle_delete_news preserves 'QFIN~SECTOR' ticker with ~",
       "QFIN~SECTOR|Tavily|abcdef123456" in cmd_del and dh.sent[-1][1].get("ok") is True,
       cmd_del)
 
+# Macro/Global ai_analyze must not overwrite `key` (ai_api_key) with macro history titles
+conn_mk, dbp_mk = make_mem_db()
+try:
+    now_mk = datetime.now(nu.EASTERN).strftime("%Y-%m-%d %H:%M:%S")
+    conn_mk.execute(
+        "INSERT INTO news (ticker, source, lang, item_hash, title_raw, title_en, "
+        "importance, pushed, url, published_at, first_seen) "
+        "VALUES ('MACRO','Regulator','zh','m1','央行降准25个基点','PBoC cuts RRR by 25bps',"
+        "8,0,'https://ex/m1',?,?)",
+        (now_mk, now_mk))
+    conn_mk.commit()
+    seen_chat_keys = []
+    def _spy_chat(base, model, key, system, user, timeout=60, allow_ai=False):
+        seen_chat_keys.append(key)
+        return '[{"number":1,"relevant":true,"title_en":"PBoC update","summary":"s","category":"regulatory","importance":7,"sentiment":"neutral","push":true,"duplicate_of":null,"known_event":false,"reason":"r","impact":"i"}]'
+    with patch.object(nu, "_chat", side_effect=_spy_chat):
+        nu.ai_analyze(
+            [{"ticker": "MACRO", "source": "Regulator", "lang": "zh",
+              "title": "新金融监管规则发布", "url": "https://ex/m2", "date": now_mk}],
+            {"tickers": ["LX"]},
+            {"ai_api_key": "sk-real-secret-token"},
+            {"MACRO": {"name_zh": "中国宏观", "name_en": "China Macro"}},
+            conn=conn_mk, run_start=now_mk, prompt_mode="macro",
+        )
+    check("Macro ai_analyze preserves real ai_api_key when macro history exists (no 401 shadow)",
+          seen_chat_keys == ["sk-real-secret-token"], repr(seen_chat_keys))
+finally:
+    cleanup_db(conn_mk, dbp_mk)
+
 print()
 print("=" * 72)
 print(f"RESULT: {'ALL CHECKS PASSED' if fail == 0 else str(fail) + ' FAILURE(S)'}")
