@@ -122,18 +122,23 @@ def _dispatch_cli() -> None:
                 parts = a.split("=", 1)
                 if len(parts) == 2 and parts[1].strip():
                     ticker_arg = parts[1].strip().upper()
+        include_pushed = "--include-pushed" in sys.argv
         if state.NO_WRITE:
             if not os.path.exists(state.DB_FILE):
                 print("  [purge-dups] no database yet - nothing to do.")
                 sys.exit(0)
             scan = _readonly_db()
-            removed, groups = purge_duplicates(scan, ticker=ticker_arg, dry_run=True)
+            removed, groups = purge_duplicates(
+                scan, ticker=ticker_arg, dry_run=True,
+                allow_pushed_victims=include_pushed)
             scan.close()
             _print_duplicate_groups(groups, removed, dry_run=True)
             print("  [purge-dups] --no-write/--dry-run: listed only, nothing deleted.")
             sys.exit(0)
         conn = _db()
-        removed, groups = purge_duplicates(conn, ticker=ticker_arg, dry_run=False)
+        removed, groups = purge_duplicates(
+            conn, ticker=ticker_arg, dry_run=False,
+            allow_pushed_victims=include_pushed)
         conn.close()
         _print_duplicate_groups(groups, removed, dry_run=False)
         sys.exit(0)

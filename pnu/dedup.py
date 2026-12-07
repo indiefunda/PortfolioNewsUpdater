@@ -11,6 +11,7 @@ from pnu.config import (
     CJK_RE,
     DUP_PURGE_SIMILARITY,
     EASTERN,
+    EVENT_REPEAT_WINDOW_DAYS,
     STORY_CONTAINMENT_MIN,
     STORY_JACCARD_MIN,
 )
@@ -168,6 +169,7 @@ def story_tokens(title):
         return set()
     tokens = set()
     for w in re.findall(r"s&p|[a-z0-9][a-z0-9.%]*", t):
+        w = w.rstrip(".")
         if (len(w) >= 3 or w in _SHORT_STORY_TOKENS) and w not in _STOPWORDS:
             tokens.add(w)
     for run in re.findall(r"[\u4e00-\u9fff]+", t):
@@ -280,6 +282,130 @@ def _same_story(a, b):
     return _jaccard(a, b) >= STORY_JACCARD_MIN
 
 
+# Event-level guard: a corporate EVENT (an earnings release for a given fiscal
+# period, a shareholder vote, a convertible-note extension, an SEC ownership
+# filing) is news ONCE. Every later article about it - a different outlet, a
+# translated headline, an analyst write-up, an Investing.com stub - is coverage,
+# not news, and is what made the digest feel like it was repeating itself.
+#
+# The period is taken from the title when stated (explicitly or as a period-end
+# date), never guessed from the clock, so last quarter's report cannot block
+# this quarter's.
+_CN_NUM = {"一": "1", "二": "2", "三": "3", "四": "4"}
+_ORD_Q = {"first": "1", "second": "2", "third": "3", "fourth": "4"}
+
+
+def _norm_cn_num(s):
+    """'二' -> '2' so Chinese and English phrasings of a quarter agree."""
+    return _CN_NUM.get(str(s), str(s))
+
+
+_EVENT_PERIOD_PATTERNS = [
+    # Q2 2026 / 2Q26 / 2Q 2026 / 2026 Q2 / 2026年(第)二季度 / 第二季度
+    (r"\b(?:Q|q)([1-4])\s*(?:FY)?\s*(20\d{2})\b",
+     lambda m: f"{m.group(2)}Q{m.group(1)}"),
+    (r"\b([1-4])(?:Q|q)\s*(?:FY)?\s*(?:20)?(\d{2})\b",
+     lambda m: f"20{m.group(2)}Q{m.group(1)}"),
+    (r"\b(20\d{2})\s*(?:FY)?\s*(?:Q|q)([1-4])\b",
+     lambda m: f"{m.group(1)}Q{m.group(2)}"),
+    (r"(20\d{2})\s*年\s*第?\s*([一二三四1-4])\s*季度",
+     lambda m: f"{m.group(1)}Q{_norm_cn_num(m.group(2))}"),
+    (r"第\s*([一二三四1-4])\s*季度",
+     lambda m: f"Q{_norm_cn_num(m.group(1))}"),
+    # English ordinals: 'Second Quarter 2026' / 'Second-Quarter 2026'
+    (r"\b(second|third|fourth|first)[\s-]*quarter\b.{0,24}?(20\d{2})",
+     lambda m: f"{m.group(2)}Q{_ORD_Q[m.group(1).lower()]}"),
+    (r"\b(20\d{2})\b.{0,24}?\b(second|third|fourth|first)[\s-]*quarter\b",
+     lambda m: f"{m.group(1)}Q{_ORD_Q[m.group(2).lower()]}"),
+    # H1 2026 / 上半年 / 2026年上半年
+    (r"\bH([12])\s*(20\d{2})\b", lambda m: f"{m.group(2)}H{m.group(1)}"),
+    (r"(20\d{2})\s*年\s*上半年", lambda m: f"{m.group(1)}H1"),
+    (r"上半年", lambda m: "H1"),
+    # FY2026 / 全年 / 年度
+    (r"\bFY\s*(20\d{2})\b", lambda m: f"{m.group(1)}FY"),
+    (r"(20\d{2})\s*年\s*全年度?", lambda m: f"{m.group(1)}FY"),
+    (r"全年度|全年业绩|年度业绩", lambda m: "FY"),
+    # A period END date is an explicit, unambiguous fiscal marker
+    # (2026-06-30 == Q2 2026 for a calendar-year filer). Both the numeric and
+    # the month-name form are handled - "for the quarter ended June 30, 2026"
+    # is the single most common earnings-release phrasing there is.
+    (r"20(\d{2})[-/年]\s*0?6[-/月]\s*30", lambda m: f"20{m.group(1)}Q2"),
+    (r"20(\d{2})[-/年]\s*0?3[-/月]\s*31", lambda m: f"20{m.group(1)}Q1"),
+    (r"20(\d{2})[-/年]\s*0?9[-/月]\s*30", lambda m: f"20{m.group(1)}Q3"),
+    (r"20(\d{2})[-/年]\s*12[-/月]\s*31", lambda m: f"20{m.group(1)}Q4"),
+    (r"\b(june|jun)\s*30,?\s*(20\d{2})",
+     lambda m: f"{m.group(2)}Q2"),
+    (r"\b(march|mar)\s*31,?\s*(20\d{2})",
+     lambda m: f"{m.group(2)}Q1"),
+    (r"\b(september|sept|sep)\s*30,?\s*(20\d{2})",
+     lambda m: f"{m.group(2)}Q3"),
+    (r"\b(december|dec)\s*31,?\s*(20\d{2})",
+     lambda m: f"{m.group(2)}Q4"),
+]
+# ORDER MATTERS: the first matching pattern names the event, so a specific
+# event must come before a general one ("...EGM to Extend Convertible Notes"
+# is a convertible-note event, not a generic EGM).
+_EVENT_NAME_PATTERNS = [
+    # NOTE: `\bresults\b` and the Chinese interim/annual-report words matter.
+    # Without them the commonest real phrasings produced NO event key at all -
+    # "Qifu Technology Q3 2026 Results", "…2Q26 Results", 乐信中报, 上半年业绩 -
+    # so the same quarter could be pushed again and again from different outlets
+    # whenever the token-similarity fallback also missed (verified 2026-10-07).
+    (r"earnings call|earnings results|financial results|quarter(?:ly)? ended|"
+     r"results for the (?:quarter|year|period)|full[- ]year results|"
+     r"\bresults\b|"
+     r"季度业绩|业绩电话会议|业绩发布|财报|年度业绩|业绩公告|业绩说明会|"
+     r"中期业绩|业绩报告|中报|半年报|半年度业绩|上半年业绩|全年业绩|年报|"
+     r"年度报告|业绩快报|业绩预告|净利润",
+     "earnings"),
+    (r"converts?ible (?:notes?|bond)|可转换(?:债券|票据)", "connote"),
+    (r"share (?:issuance|placement)|配股|增发|供股", "shareissue"),
+    (r"dividend|分红|派息", "dividend"),
+    (r"share repurchase|buyback|回购", "buyback"),
+    (r"extraordinary general meeting|\bEGM\b|临时股东大会|股东特别大会", "egm"),
+    # SEC ownership / insider sale filings (often echoed by Investing.com,
+    # Minichart, etc. days after EDGAR). Periodless so a filing date on
+    # 12-31/06-30 never splits across different period tags.
+    (r"\bform\s+144\b|144表格", "form144"),
+    (r"\bform\s+4\b", "form4"),
+    (r"\b(?:sc|schedule)\s*13g\b", "sc13g"),
+    (r"\b(?:sc|schedule)\s*13d\b", "sc13d"),
+]
+_PERIODLESS_EVENTS = frozenset({"form144", "form4", "sc13g", "sc13d"})
+
+
+def _event_period(title):
+    """('2026Q2' | 'H1' | 'FY' | None) - the fiscal period stated in a title."""
+    # Chinese sources mix full-width （）／， with ASCII (a Chinese headline can
+    # carry "（Lufax Holding Ltd. 2026 Q2 Results）"). Fold the full-width forms
+    # to ASCII first, or the period patterns silently miss.
+    title = (title or "").translate(str.maketrans("（）［］，／：", "()[],/:"))
+    for pat, fmt in _EVENT_PERIOD_PATTERNS:
+        m = re.search(pat, title, re.IGNORECASE)
+        if m:
+            return fmt(m)
+    return None
+
+
+def event_key(item):
+    """
+    A stable key for the corporate EVENT behind an item, or None.
+
+    Combines the category (earnings / egm / dividend / form144 ...) with the
+    fiscal period when the title states one (except periodless SEC filing keys).
+    None means "this item is not a recurring corporate event", so the event
+    guard steps aside and only the per-story repeat gate applies.
+    """
+    hay = " ".join(str(item.get(k) or "") for k in ("title", "title_en"))
+    for pat, name in _EVENT_NAME_PATTERNS:
+        if re.search(pat, hay, re.IGNORECASE):
+            if name in _PERIODLESS_EVENTS:
+                return name
+            period = _event_period(hay)
+            return f"{name}:{period}" if period else name
+    return None
+
+
 # Which source wins when several outlets carry the same story. The order
 # encodes SIGNAL, not volume: a Chinese-language report, a filing or the
 # company's own site beats a syndication aggregator.
@@ -291,11 +417,27 @@ STORY_SOURCE_RANK = {
     "Exa": 9, "Baidu": 10,
 }
 
+# Zero-detail boilerplate stubs (e.g. "Form 144 Yuanbao Inc. for 5 December By
+# Investing.com") should always lose to an official SEC filing or a richer
+# headline that names the seller/share count.
+_BOILERPLATE_STUB_RE = re.compile(
+    r"^\s*form\s+(?:3|4|144)\b.+\bby\s+investing\.com\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_stub_title(title, source=""):
+    if (source or "") in ("SEC", "HKEX"):
+        return False
+    return bool(_BOILERPLATE_STUB_RE.search(str(title or "")))
+
 
 def _story_rank(item):
-    """Lower is better: source signal, then Chinese, then dated, then snippet."""
+    """Lower is better: non-stub, source signal, then Chinese, then dated, then snippet."""
+    src = item.get("source", "")
     return (
-        STORY_SOURCE_RANK.get(item.get("source", ""), 50),
+        1 if _is_stub_title(item.get("title") or item.get("title_en") or "", src) else 0,
+        STORY_SOURCE_RANK.get(src, 50),
         0 if item.get("lang") == "zh" else 1,
         0 if (item.get("published_at") or item.get("date")) else 1,
         0 if item.get("snippet") else 1,
@@ -390,6 +532,20 @@ def _conflicting_actors(a, b):
     return bool(aa and ab and not (aa & ab))
 
 
+def _within_event_window(first_seen_a, first_seen_b, window_days=EVENT_REPEAT_WINDOW_DAYS):
+    """True when two YYYY-MM-DD[ HH:MM:SS] strings fall within window_days."""
+    try:
+        da = datetime.strptime(str(first_seen_a or "")[:19], "%Y-%m-%d %H:%M:%S")
+        db = datetime.strptime(str(first_seen_b or "")[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        try:
+            da = datetime.strptime(str(first_seen_a or "")[:10], "%Y-%m-%d")
+            db = datetime.strptime(str(first_seen_b or "")[:10], "%Y-%m-%d")
+        except ValueError:
+            return True
+    return abs((da - db).total_seconds()) <= window_days * 86400
+
+
 def _dup_pair_matches(row_a, row_b, allow_pushed_victim=False):
     """Do these two STORED rows describe the same story?
 
@@ -411,6 +567,11 @@ def _dup_pair_matches(row_a, row_b, allow_pushed_victim=False):
         return False
     if _conflicting_actors(ta, tb):
         return False
+    ev_a = event_key({"title": title_a, "title_en": title_a})
+    ev_b = event_key({"title": title_b, "title_en": title_b})
+    if ev_a and ev_a == ev_b:
+        if ":" in ev_a or (ev_a in _PERIODLESS_EVENTS and _within_event_window(row_a[7], row_b[7])):
+            return True
     if min(len(ta), len(tb)) < 3:
         return ta == tb
     return _duplicate_similarity(ta, tb) >= DUP_PURGE_SIMILARITY
@@ -424,10 +585,11 @@ _DUP_COLS = ("id, ticker, source, lang, "
 
 def _dup_keep_rank(row):
     """Lower is better. A PUSHED row is real delivery history and always wins;
-    then importance; then the source-signal order; then the earliest sighting."""
+    then non-stub headlines; then importance; then source-signal order."""
     _id, _ticker, source, lang, _title, importance, pushed, first_seen, _url = row
     return (
         0 if pushed else 1,
+        1 if _is_stub_title(_title, source) else 0,
         -(importance if isinstance(importance, int) else 0),
         STORY_SOURCE_RANK.get(source or "", 50),
         0 if lang == "zh" else 1,
@@ -487,12 +649,13 @@ def find_duplicate_groups(conn, ticker=None, allow_pushed_victims=False):
     return groups
 
 
-def purge_duplicates(conn, ticker=None, dry_run=False):
+def purge_duplicates(conn, ticker=None, dry_run=False, allow_pushed_victims=False):
     """Delete stored same-story duplicates, keeping the best copy of each.
 
     Returns (removed_count, groups). With dry_run the connection is only read.
     """
-    groups = find_duplicate_groups(conn, ticker=ticker)
+    groups = find_duplicate_groups(conn, ticker=ticker,
+                                   allow_pushed_victims=allow_pushed_victims)
     victims = [r for g in groups for r in g["victims"]]
     if victims and not dry_run:
         conn.executemany("DELETE FROM news WHERE id=?", [(r[0],) for r in victims])
@@ -532,20 +695,22 @@ def _print_duplicate_groups(groups, removed, dry_run):
 
 def dedupe_same_story(items):
     """
-    Collapse the SAME story arriving from several sources into one primary
-    item (the per-source hash cannot see across sources, and the AI folding
-    runs too late to stop the digest filling with four copies of one earnings
-    release). Keeps the best-sourced copy per story, marks the rest
-    `_superseded` - they are still analysed and stored for browsing, but they
-    can never occupy a digest seat. Returns (kept, collapsed_count).
+    Collapse the SAME story or SEC filing event arriving from several sources
+    into one primary item (the per-source hash cannot see across sources, and
+    the AI folding runs too late to stop the digest filling with multiple
+    copies of one Form 144 or syndicated release). Keeps the best-sourced copy
+    per story, marks the rest `_superseded` - they can never occupy a digest
+    seat. Returns (kept, collapsed_count).
     """
-    clusters: list[dict] = []  # list of {"tokens": set, "title": str, "ticker": str, "members": [items]}
+    clusters: list[dict] = []  # {"tokens", "title", "ticker", "event_key", "members"}
     for it in items:
         raw_title = it.get("title", "") or ""
         tok = story_tokens(raw_title)
+        raw_ev = event_key(it)
+        ev = raw_ev if raw_ev in _PERIODLESS_EVENTS else None
         it["_story_tokens"] = tok
         placed = False
-        if tok:
+        if tok or ev:
             for cl in clusters:
                 # Only compare within a ticker: the same sector headline under
                 # two tickers is a relevance problem, not a duplicate one.
@@ -556,13 +721,17 @@ def dedupe_same_story(items):
                 if (_opposite_polarity(tok, cl["tokens"])
                         or _conflicting_actors(tok, cl["tokens"])):
                     continue
-                if _same_story(tok, cl["tokens"]):
+                if (ev and cl["event_key"] and ev == cl["event_key"]) \
+                        or _same_story(tok, cl["tokens"]):
                     cl["members"].append(it)
+                    if ev and not cl["event_key"]:
+                        cl["event_key"] = ev
                     placed = True
                     break
         if not placed:
             clusters.append({"tokens": tok, "title": raw_title,
-                             "ticker": it.get("ticker"), "members": [it]})
+                             "ticker": it.get("ticker"), "event_key": ev,
+                             "members": [it]})
     kept, collapsed = [], 0
     for cl in clusters:
         primary = min(cl["members"], key=_story_rank)

@@ -25,11 +25,18 @@ from pnu.config import (
     PUSH_REPEAT_JACCARD,
 )
 from pnu.dedup import (
+    _CN_NUM as _CN_NUM,
+    _EVENT_NAME_PATTERNS as _EVENT_NAME_PATTERNS,
+    _EVENT_PERIOD_PATTERNS as _EVENT_PERIOD_PATTERNS,
+    _ORD_Q as _ORD_Q,
     _clean_title,
     _conflicting_actors,
     _conflicting_symbols,
+    _event_period as _event_period,
     _jaccard,
+    _norm_cn_num as _norm_cn_num,
     _opposite_polarity,
+    event_key as event_key,
     is_junk_url,
     story_tokens,
 )
@@ -170,120 +177,6 @@ def _db() -> sqlite3.Connection:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_news_first_seen ON news (first_seen)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_news_ticker ON news (ticker)")
     return conn
-
-
-# Event-level guard: a corporate EVENT (an earnings release for a given fiscal
-# period, a shareholder vote, a convertible-note extension) is news ONCE. Every
-# later article about it - a different outlet, a translated headline, an
-# analyst write-up - is coverage, not news, and is what made the digest feel
-# like it was repeating itself for days.
-#
-# The period is taken from the title when stated (explicitly or as a period-end
-# date), never guessed from the clock, so last quarter's report cannot block
-# this quarter's.
-_CN_NUM = {"一": "1", "二": "2", "三": "3", "四": "4"}
-_ORD_Q = {"first": "1", "second": "2", "third": "3", "fourth": "4"}
-
-
-def _norm_cn_num(s):
-    """'二' -> '2' so Chinese and English phrasings of a quarter agree."""
-    return _CN_NUM.get(str(s), str(s))
-
-
-_EVENT_PERIOD_PATTERNS = [
-    # Q2 2026 / 2Q26 / 2Q 2026 / 2026 Q2 / 2026年(第)二季度 / 第二季度
-    (r"\b(?:Q|q)([1-4])\s*(?:FY)?\s*(20\d{2})\b",
-     lambda m: f"{m.group(2)}Q{m.group(1)}"),
-    (r"\b([1-4])(?:Q|q)\s*(?:FY)?\s*(?:20)?(\d{2})\b",
-     lambda m: f"20{m.group(2)}Q{m.group(1)}"),
-    (r"\b(20\d{2})\s*(?:FY)?\s*(?:Q|q)([1-4])\b",
-     lambda m: f"{m.group(1)}Q{m.group(2)}"),
-    (r"(20\d{2})\s*年\s*第?\s*([一二三四1-4])\s*季度",
-     lambda m: f"{m.group(1)}Q{_norm_cn_num(m.group(2))}"),
-    (r"第\s*([一二三四1-4])\s*季度",
-     lambda m: f"Q{_norm_cn_num(m.group(1))}"),
-    # English ordinals: 'Second Quarter 2026' / 'Second-Quarter 2026'
-    (r"\b(second|third|fourth|first)[\s-]*quarter\b.{0,24}?(20\d{2})",
-     lambda m: f"{m.group(2)}Q{_ORD_Q[m.group(1).lower()]}"),
-    (r"\b(20\d{2})\b.{0,24}?\b(second|third|fourth|first)[\s-]*quarter\b",
-     lambda m: f"{m.group(1)}Q{_ORD_Q[m.group(2).lower()]}"),
-    # H1 2026 / 上半年 / 2026年上半年
-    (r"\bH([12])\s*(20\d{2})\b", lambda m: f"{m.group(2)}H{m.group(1)}"),
-    (r"(20\d{2})\s*年\s*上半年", lambda m: f"{m.group(1)}H1"),
-    (r"上半年", lambda m: "H1"),
-    # FY2026 / 全年 / 年度
-    (r"\bFY\s*(20\d{2})\b", lambda m: f"{m.group(1)}FY"),
-    (r"(20\d{2})\s*年\s*全年度?", lambda m: f"{m.group(1)}FY"),
-    (r"全年度|全年业绩|年度业绩", lambda m: "FY"),
-    # A period END date is an explicit, unambiguous fiscal marker
-    # (2026-06-30 == Q2 2026 for a calendar-year filer). Both the numeric and
-    # the month-name form are handled - "for the quarter ended June 30, 2026"
-    # is the single most common earnings-release phrasing there is.
-    (r"20(\d{2})[-/年]\s*0?6[-/月]\s*30", lambda m: f"20{m.group(1)}Q2"),
-    (r"20(\d{2})[-/年]\s*0?3[-/月]\s*31", lambda m: f"20{m.group(1)}Q1"),
-    (r"20(\d{2})[-/年]\s*0?9[-/月]\s*30", lambda m: f"20{m.group(1)}Q3"),
-    (r"20(\d{2})[-/年]\s*12[-/月]\s*31", lambda m: f"20{m.group(1)}Q4"),
-    (r"\b(june|jun)\s*30,?\s*(20\d{2})",
-     lambda m: f"{m.group(2)}Q2"),
-    (r"\b(march|mar)\s*31,?\s*(20\d{2})",
-     lambda m: f"{m.group(2)}Q1"),
-    (r"\b(september|sept|sep)\s*30,?\s*(20\d{2})",
-     lambda m: f"{m.group(2)}Q3"),
-    (r"\b(december|dec)\s*31,?\s*(20\d{2})",
-     lambda m: f"{m.group(2)}Q4"),
-]
-# ORDER MATTERS: the first matching pattern names the event, so a specific
-# event must come before a general one ("...EGM to Extend Convertible Notes"
-# is a convertible-note event, not a generic EGM).
-_EVENT_NAME_PATTERNS = [
-    # NOTE: `\bresults\b` and the Chinese interim/annual-report words matter.
-    # Without them the commonest real phrasings produced NO event key at all -
-    # "Qifu Technology Q3 2026 Results", "…2Q26 Results", 乐信中报, 上半年业绩 -
-    # so the same quarter could be pushed again and again from different outlets
-    # whenever the token-similarity fallback also missed (verified 2026-10-07).
-    (r"earnings call|earnings results|financial results|quarter(?:ly)? ended|"
-     r"results for the (?:quarter|year|period)|full[- ]year results|"
-     r"\bresults\b|"
-     r"季度业绩|业绩电话会议|业绩发布|财报|年度业绩|业绩公告|业绩说明会|"
-     r"中期业绩|业绩报告|中报|半年报|半年度业绩|上半年业绩|全年业绩|年报|"
-     r"年度报告|业绩快报|业绩预告|净利润",
-     "earnings"),
-    (r"converts?ible (?:notes?|bond)|可转换(?:债券|票据)", "connote"),
-    (r"share (?:issuance|placement)|配股|增发|供股", "shareissue"),
-    (r"dividend|分红|派息", "dividend"),
-    (r"share repurchase|buyback|回购", "buyback"),
-    (r"extraordinary general meeting|\bEGM\b|临时股东大会|股东特别大会", "egm"),
-]
-
-
-def _event_period(title):
-    """('2026Q2' | 'H1' | 'FY' | None) - the fiscal period stated in a title."""
-    # Chinese sources mix full-width （）／， with ASCII (a Chinese headline can
-    # carry "（Lufax Holding Ltd. 2026 Q2 Results）"). Fold the full-width forms
-    # to ASCII first, or the period patterns silently miss.
-    title = (title or "").translate(str.maketrans("（）［］，／：", "()[],/:"))
-    for pat, fmt in _EVENT_PERIOD_PATTERNS:
-        m = re.search(pat, title, re.IGNORECASE)
-        if m:
-            return fmt(m)
-    return None
-
-
-def event_key(item: dict[str, Any]) -> str | None:
-    """
-    A stable key for the corporate EVENT behind an item, or None.
-
-    Combines the category (earnings / egm / dividend ...) with the fiscal
-    period when the title states one. None means "this item is not a recurring
-    corporate event", so the event guard steps aside and only the per-story
-    repeat gate applies.
-    """
-    hay = " ".join(str(item.get(k) or "") for k in ("title", "title_en"))
-    for pat, name in _EVENT_NAME_PATTERNS:
-        if re.search(pat, hay, re.IGNORECASE):
-            period = _event_period(hay)
-            return f"{name}:{period}" if period else name
-    return None
 
 
 def canonical_url(item: dict[str, Any]) -> str:
@@ -1359,3 +1252,26 @@ def get_recent_macro_titles(conn: sqlite3.Connection, ticker: str = "MACRO", day
     except Exception:
         return []
     return [f"{r[0]}  [seen {str(r[1])[:10]}]" for r in rows if r[0]]
+
+
+def get_recent_stored_titles(conn: sqlite3.Connection, ticker: str, days: int = 7,
+                             limit: int = 12, min_importance: int = 4) -> list[str]:
+    """
+    Recent stored archive titles for one ticker (newest first), covering rows
+    already in `news` that were not pushed (e.g. a stored SEC Form 144 or
+    score-4 story) so the AI recognizes duplicate re-reports on later runs.
+    """
+    if conn is None or not ticker:
+        return []
+    cutoff = (datetime.now(EASTERN) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        rows = conn.execute(
+            "SELECT COALESCE(NULLIF(title_en, ''), title_raw), first_seen "
+            "FROM news WHERE ticker=? AND first_seen >= ? "
+            "AND (source IN ('SEC', 'HKEX') OR COALESCE(importance, 0) >= ?) "
+            "ORDER BY first_seen DESC LIMIT ?",
+            (ticker, cutoff, min_importance, limit)).fetchall()
+    except Exception:
+        return []
+    return [f"{r[0]}  [stored {str(r[1])[:10]}]" for r in rows if r[0]]
+

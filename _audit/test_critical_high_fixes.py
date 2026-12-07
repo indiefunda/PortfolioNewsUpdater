@@ -749,6 +749,84 @@ try:
 finally:
     cleanup_db(conn_mk, dbp_mk)
 
+# Regression: YB live duplicate Form 144s, within-batch push dedup, quote-card junk,
+# and per-ticker stored history in ai_analyze.
+check("event_key extracts form144 across SEC / Investing.com / Minichart (periodless even on 12-31)",
+      nu.event_key({"title": "Yuanbao Inc. — Form 144 filed 2026-12-31"}) == "form144"
+      and nu.event_key({"title": "Form 144 Yuanbao Inc. for 5 December By Investing.com"}) == "form144"
+      and nu.event_key({"title": "Yuanbao Inc. Form 144: Lunar Link Limited proposes sale of 233,007 ADRs - Minichart"}) == "form144")
+check("story_tokens strips trailing period on Inc./Ltd. stopwords",
+      "inc." not in nu.story_tokens("Form 144 Yuanbao Inc. for 5 December By Investing.com")
+      and "inc" not in nu.story_tokens("Form 144 Yuanbao Inc. for 5 December By Investing.com"))
+
+yb_f144_pair = [
+    {"ticker": "YB", "source": "Tavily", "lang": "en", "date": "2026-12-07 00:05:00",
+     "title": "Form 144 Yuanbao Inc. for 5 December By Investing.com", "url": "https://inv/1"},
+    {"ticker": "YB", "source": "GoogleNews", "lang": "en", "date": "2026-12-07 00:05:00",
+     "title": "Yuanbao Inc. Form 144: Lunar Link Limited proposes sale of 233,007 ADRs - Minichart",
+     "url": "https://gn/1"},
+]
+yb_kept, yb_col = nu.dedupe_same_story(yb_f144_pair)
+check("dedupe_same_story collapses Form 144 Investing.com + Minichart to 1 (keeps Minichart over stub)",
+      len(yb_kept) == 1 and yb_col == 1 and "Lunar Link" in yb_kept[0]["title"],
+      repr([(x["source"], x["title"]) for x in yb_kept]))
+
+# Within-batch event_key dedup inside select_push_items (even if dedupe_same_story was bypassed)
+now_et_yb = datetime.now(nu.EASTERN)
+now_s_yb = now_et_yb.strftime("%Y-%m-%d %H:%M:%S")
+batch_f144 = [
+    {"ticker": "YB", "source": "Tavily", "lang": "en", "published_at": now_s_yb,
+     "title": "Form 144 Yuanbao Inc. for 5 December By Investing.com",
+     "title_en": "Form 144 Yuanbao Inc. for 5 December By Investing.com",
+     "importance": 6, "push": True, "url": "https://inv/2"},
+    {"ticker": "YB", "source": "GoogleNews", "lang": "en", "published_at": now_s_yb,
+     "title": "Yuanbao Inc. Form 144: Lunar Link Limited proposes sale of 233,007 ADRs - Minichart",
+     "title_en": "Yuanbao Inc. Form 144: Lunar Link Limited proposes sale of 233,007 ADRs - Minichart",
+     "importance": 6, "push": True, "url": "https://gn/2"},
+]
+pushed_yb = nu.select_push_items(
+    batch_f144, {"push_mode": "all", "push_min_importance": 4, "push_max_per_ticker": 3},
+    conn=None, now=now_et_yb)
+check("select_push_items pushes at most 1 Form 144 per ticker in same batch (prefers Minichart over stub)",
+      len(pushed_yb) == 1 and "Lunar Link" in pushed_yb[0]["title"],
+      repr([(x["source"], x["title"]) for x in pushed_yb]))
+
+check("is_junk_content rejects bare quote card 'YB US$11.39 Yuanbao Inc.'",
+      nu.is_junk_content("YB US$11.39 Yuanbao Inc.") is True)
+check("is_junk_content rejects English Guchacha risk-screening card",
+      nu.is_junk_content("Yuanbao (YB) financial risk screening: no red flags | health check 78 points | Guchacha") is True)
+check("is_junk_content still keeps real YB news headlines",
+      not nu.is_junk_content("Yuanbao Inc. Form 144: Lunar Link Limited proposes sale of 233,007 ADRs - Minichart")
+      and not nu.is_junk_content("Yuanbao: Paid To Wait While The Market Ignores The Cash"))
+
+# Per-ticker ai_analyze includes recent stored SEC filing in ALREADY SEEN history
+conn_yb, dbp_yb = make_mem_db()
+try:
+    conn_yb.execute(
+        "INSERT INTO news (ticker, source, lang, item_hash, title_raw, title_en, "
+        "importance, pushed, first_seen) VALUES (?,?,?,?,?,?,?,?,?)",
+        ("YB", "SEC", "en", "h_sec_144", "Yuanbao Inc. — Form 144 filed 2026-12-03",
+         "Yuanbao Inc. — Form 144 filed 2026-12-03", 4, 0, now_s_yb),
+    )
+    conn_yb.commit()
+    seen_prompts_yb = []
+    def _spy_chat_yb(base, model, key, system, user, timeout=60, allow_ai=False):
+        seen_prompts_yb.append(user)
+        return '[{"number":1,"relevant":true,"title_en":"Form 144","summary":"s","category":"ownership","importance":5,"sentiment":"neutral","push":false,"duplicate_of":null,"known_event":true,"reason":"r","impact":""}]'
+    with patch.object(nu, "_chat", side_effect=_spy_chat_yb):
+        nu.ai_analyze(
+            [{"ticker": "YB", "source": "Tavily", "lang": "en",
+              "title": "Form 144 Yuanbao Inc. for 5 December By Investing.com",
+              "url": "https://inv/3", "date": now_s_yb}],
+            {"tickers": ["YB"]}, {"ai_api_key": "sk-test"},
+            {"YB": {"name_zh": "元保", "name_en": "Yuanbao Inc."}},
+            conn=conn_yb, run_start=now_s_yb,
+        )
+    check("Ticker ai_analyze includes recent stored SEC filing in ALREADY SEEN prompt",
+          bool(seen_prompts_yb) and "Form 144 filed 2026-12-03" in seen_prompts_yb[0])
+finally:
+    cleanup_db(conn_yb, dbp_yb)
+
 print()
 print("=" * 72)
 print(f"RESULT: {'ALL CHECKS PASSED' if fail == 0 else str(fail) + ' FAILURE(S)'}")

@@ -27,6 +27,7 @@ from pnu.config import (
     TAVILY_API,
     TAVILY_MAX_DAILY_SEARCHES,
     TAVILY_MAX_MONTHLY_SEARCHES,
+    is_junk_content,
 )
 from pnu.dates import (
     _date_from_url,
@@ -616,7 +617,7 @@ def fetch_deepseek_search(query: str, secrets: dict[str, Any], config: dict[str,
         url = str(r.get("url") or "").strip()
         if not title or not url:
             continue
-        if is_junk_url(url):
+        if is_junk_url(url) or is_junk_content(title):
             junk += 1
             continue
         if terms and not tavily_term_match(title, terms, stems):

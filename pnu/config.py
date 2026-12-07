@@ -305,6 +305,13 @@ JUNK_CONTENT_PATTERNS: tuple[str, ...] = (
     r'stock now rated ["\'“]?[a-z][a-z\s-]{1,20}["\'”]? by',
     r"may be below fair value",
     r"press releases?$", r"earnings calendar for", r"options chain",
+    # Bare stock-price quote cards ("YB US$11.39 Yuanbao Inc.", "LX $4.20 ...").
+    r"^\s*[a-z]{1,5}(?:\.[a-z]{1,2})?\s+(?:us|hk|cn|s|a|c)?\$\s*\d+(?:\.\d+)?",
+    r"^\s*[a-z0-9.\-]{1,8}\s*[-–—|:]\s*(?:us|hk|cn)?\$\s*\d+(?:\.\d+)?",
+    # English translations of Chinese risk-screener cards (Guchacha / 财务排雷).
+    r"financial risk screening",
+    r"health check\s+\d+\s+points",
+    r"\bguchacha\b|股查查",
 )
 
 

@@ -23,6 +23,15 @@ from pnu.dates import (
     _normalize_pub,
 )
 from pnu.db import _story_already_pushed
+from pnu.dedup import (
+    _conflicting_actors,
+    _conflicting_symbols,
+    _is_stub_title,
+    _opposite_polarity,
+    _same_story,
+    event_key,
+    story_tokens,
+)
 from pnu.state import _cfg_int
 
 def build_snapshot(conn: Any, hours: int = 24, limit: int = 10) -> str | None:
@@ -463,7 +472,11 @@ def select_push_items(enriched: list[dict[str, Any]], config: dict[str, Any], co
         candidates.append(it)
 
     candidates.sort(
-        key=lambda it: ((it.get("importance") or 0), 1 if it.get("lang") == "zh" else 0),
+        key=lambda it: (
+            (it.get("importance") or 0),
+            0 if _is_stub_title(it.get("title") or it.get("title_en") or "", it.get("source", "")) else 1,
+            1 if it.get("lang") == "zh" else 0,
+        ),
         reverse=True)
 
     # (6) Round-robin seat allocation. Within a ticker the order stays by
@@ -476,6 +489,8 @@ def select_push_items(enriched: list[dict[str, Any]], config: dict[str, Any], co
 
     pushed: list[dict] = []
     counts: dict[str, int] = {}
+    pushed_events: set[tuple[str, str]] = set()
+    pushed_stories: dict[str, list[tuple[str, set[str]]]] = {}
     progressed = True
     while progressed and len(pushed) < max_digest:
         progressed = False
@@ -485,18 +500,46 @@ def select_push_items(enriched: list[dict[str, Any]], config: dict[str, Any], co
             if counts.get(t, 0) >= max_per_ticker:
                 continue
             pool = by_ticker[t]
-            while pool and pool[0] in pushed:
-                pool.pop(0)
-            if not pool:
+            chosen = None
+            while pool:
+                cand = pool.pop(0)
+                if cand in pushed:
+                    continue
+                ev = event_key(cand)
+                raw_t = str(cand.get("title") or cand.get("title_en") or "")
+                tok = cand.get("_story_tokens") or story_tokens(raw_t)
+                dup_in_batch = False
+                if ev and (t, ev) in pushed_events:
+                    dup_in_batch = True
+                elif tok:
+                    for prev_title, prev_tok in pushed_stories.get(t, ()):
+                        if (_conflicting_symbols(raw_t, prev_title)
+                                or _opposite_polarity(tok, prev_tok)
+                                or _conflicting_actors(tok, prev_tok)):
+                            continue
+                        if _same_story(tok, prev_tok):
+                            dup_in_batch = True
+                            break
+                if dup_in_batch:
+                    cand["_superseded"] = True
+                    continue
+                chosen = (cand, ev, raw_t, tok)
+                break
+            if chosen is None:
                 continue
-            pushed.append(pool.pop(0))
+            cand, ev, raw_t, tok = chosen
+            pushed.append(cand)
             counts[t] = counts.get(t, 0) + 1
+            if ev:
+                pushed_events.add((t, ev))
+            if tok:
+                pushed_stories.setdefault(t, []).append((raw_t, tok))
             progressed = True
     # Anything that was a candidate but found no seat (per-ticker cap or the
     # digest cap) is marked so the run log can account for it.
     seated = {id(it) for it in pushed}
     for it in candidates:
-        if id(it) not in seated:
+        if id(it) not in seated and not it.get("_superseded"):
             it["_no_seat"] = True
     return pushed
 

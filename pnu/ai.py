@@ -25,6 +25,7 @@ from pnu.db import (
     _domain_of,
     get_recent_macro_titles,
     get_recent_pushed_titles,
+    get_recent_stored_titles,
 )
 from pnu.dedup import is_chinese
 
@@ -250,6 +251,18 @@ def ai_analyze(items: list[dict[str, Any]], config: dict[str, Any], secrets: dic
                     seen_h.add(norm_t)
                     history.append(t)
             history = history[:SEMANTIC_DEDUP_HISTORY + 15]
+        elif conn and mode == "ticker":
+            # Also include recent stored (unpushed) archive rows such as SEC
+            # filings (e.g. Form 144 stored at score 4) so secondary echoes
+            # from Investing.com / Minichart days later are recognized as the
+            # same event rather than re-stored as fresh duplicates.
+            seen_h = {t.split("  [", 1)[0].strip().lower() for t in history}
+            for t in get_recent_stored_titles(conn, ticker, days=7, limit=10):
+                norm_t = t.split("  [", 1)[0].strip().lower()
+                if norm_t and norm_t not in seen_h:
+                    seen_h.add(norm_t)
+                    history.append(t)
+            history = history[:SEMANTIC_DEDUP_HISTORY + 10]
         hist_lines = [f"- {t}" for t in history]
         if mode in ("macro", "global"):
             # Macro tiers: framed around impact on the user's ACTUAL holdings -
