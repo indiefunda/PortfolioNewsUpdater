@@ -521,6 +521,32 @@ def _event_groups(items, drop_known=True):
     return canonical, dropped
 
 
+def delete_rescued_rows(conn: sqlite3.Connection | None, items: list[dict[str, Any]]) -> int:
+    """Remove previously-stored unscored rescued rows that AI later rejected.
+
+    Without this, a row inserted with `importance IS NULL` during an AI outage
+    (then rescued on the next run and judged irrelevant/duplicate/repeat) stayed
+    in `news` forever as an unscored zombie row (`Imp = —`).
+    """
+    if state.NO_WRITE or conn is None or not items:
+        return 0
+    removed = 0
+    try:
+        for it in items:
+            if not it.get("rescued"):
+                continue
+            cur = conn.execute(
+                "DELETE FROM news WHERE ticker=? AND source=? AND item_hash=? AND pushed=0",
+                (it.get("ticker", ""), it.get("source", ""), _hash_of(it)),
+            )
+            removed += cur.rowcount
+        if removed:
+            conn.commit()
+    except sqlite3.Error:
+        pass
+    return removed
+
+
 def promote_run(conn: sqlite3.Connection, items: list[dict[str, Any]], run_id: str | None = None, tickers: Any = None, staging_ids: list[Any] | None = None) -> tuple[int, int, int]:
     """
     Promote the canonical item of each event into `news`; drop its copies.
@@ -537,6 +563,8 @@ def promote_run(conn: sqlite3.Connection, items: list[dict[str, Any]], run_id: s
                 if it.get("_drop_reason") == "already_delivered")
     copies = sum(1 for it in dropped
                  if it.get("_drop_reason") == "same_event")
+    if dropped:
+        delete_rescued_rows(conn, dropped)
     for it in canonical:
         insert_news(conn, it)          # carries sources_count / also_seen
         if it.get("sources_count", 1) > 1:

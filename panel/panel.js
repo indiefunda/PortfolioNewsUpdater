@@ -433,30 +433,30 @@ async function loadNews(){
 }
 
 async function purgeJunk(){
-  // Step 1: low-quality stored items (never-pushed, scored <= 2). Safe.
-  if(!confirm('Step 1 of 2 - delete STORED (never-pushed) items scored <= 2? This cleans out old filter-gap junk (Heineken for LX, etc.). Pushed items and higher-scored stored items are kept.')) return;
-  $('newsStatus').textContent = '🧹 Purging low-quality items...';
+  // Step 1: low-quality, unscored-orphan, off-topic MACRO, and quote/screener junk.
+  if(!confirm('Step 1 of 2 - delete stored junk (low-score/unscored rows, off-topic MACRO, claim-farming, quote/screener cards, and unrelated items)?')) return;
+  $('newsStatus').textContent = '🧹 Purging junk & updating hosted page...';
   let a;
   try { a = await api('/api/purge_junk', {}); }
   catch(e){ $('newsStatus').textContent = '❌ '+errText(e, 'junk purge failed'); return; }
   if(!a.ok){ $('newsStatus').textContent = '❌ '+(a.error||'junk purge failed'); return; }
 
-  // Step 2: duplicate stories. Sized with a DRY RUN first - a purge can remove
-  // a large share of the archive, so it must never run unseen.
+  // Step 2: duplicate stories (including extra pushed copies of the same event).
+  // Sized with a DRY RUN first so the user always sees what will be removed.
   $('newsStatus').textContent = '🔍 Checking for duplicate stories...';
   let b;
-  try { b = await api('/api/purge_duplicates', {dry:true}); }
+  try { b = await api('/api/purge_duplicates', {dry:true, include_pushed:true}); }
   catch(e){ $('newsStatus').textContent = '✅ '+a.output+' | ❌ '+errText(e, 'duplicate check failed'); loadNews().catch(()=>{}); return; }
   if(!b.ok){ $('newsStatus').textContent = '✅ '+a.output+' | ❌ '+(b.error||'duplicate check failed'); loadNews().catch(()=>{}); return; }
   const m = /ROWS=([0-9]+)/.exec(b.output||'');
   const n = m ? parseInt(m[1],10) : 0;
   if(!n){ $('newsStatus').textContent = '✅ '+a.output+' | ✅ No duplicate stories found.'; loadNews().catch(()=>{}); return; }
   const preview = (b.output||'').slice(0, 1200);
-  if(!confirm('Step 2 of 2 - found '+n+' row(s) that are the SAME story stored more than once. Keep the best copy of each and delete the rest? Rows that were pushed to Telegram are never deleted. Preview: '+preview)) return;
+  if(!confirm('Step 2 of 2 - found '+n+' duplicate row(s) of the SAME story/event. Keep the single best copy of each and delete the rest? Preview: '+preview)) return;
 
-  $('newsStatus').textContent = '🧹 Removing duplicates...';
+  $('newsStatus').textContent = '🧹 Removing duplicates & syncing hosted page...';
   let c;
-  try { c = await api('/api/purge_duplicates', {dry:false}); }
+  try { c = await api('/api/purge_duplicates', {dry:false, include_pushed:true}); }
   catch(e){ $('newsStatus').textContent = '❌ '+errText(e, 'duplicate purge failed'); return; }
   $('newsStatus').textContent = c.ok ? ('✅ '+a.output+' | '+c.output) : '❌ '+(c.error||'duplicate purge failed');
   loadNews().catch(()=>{});

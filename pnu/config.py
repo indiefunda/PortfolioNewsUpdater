@@ -303,7 +303,7 @@ JUNK_CONTENT_PATTERNS: tuple[str, ...] = (
     r"why is .{1,60} stock (?:rising|falling|moving|up|down) today",
     r"analysts offer insights on",
     r'stock now rated ["\'“]?[a-z][a-z\s-]{1,20}["\'”]? by',
-    r"may be below fair value",
+    r"(?:may|could|might)\s+(?:be|trade)\s+below\s+fair\s+value|trading\s+below\s+fair\s+value",
     r"press releases?$", r"earnings calendar for", r"options chain",
     # Bare stock-price quote cards ("YB US$11.39 Yuanbao Inc.", "LX $4.20 ...").
     r"^\s*[a-z]{1,5}(?:\.[a-z]{1,2})?\s+(?:us|hk|cn|s|a|c)?\$\s*\d+(?:\.\d+)?",

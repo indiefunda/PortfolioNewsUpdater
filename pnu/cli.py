@@ -41,6 +41,7 @@ from pnu.fetchers.search import (
 )
 from pnu.macro import (
     is_sector_regulation,
+    market_noise,
     purge_macro_noise,
     wants_macro_tier,
 )
@@ -218,14 +219,20 @@ def _dispatch_cli() -> None:
                 "importance, pushed FROM news").fetchall():
             title = f"{raw or ''} {en or ''}".strip()
             text = f"{title} {snippet or ''}"
-            if (src or "") not in ("SEC", "HKEX") and is_junk_content(title):
+            if (src or "") not in ("SEC", "HKEX") and (
+                is_junk_content(raw) or is_junk_content(en)
+            ):
                 rules["junk_content"].add(rid)
                 continue
             tku = (tk or "").upper()
             if tku == "MACRO":
-                if not (wants_macro_tier(text, extra=macro_extra)
-                        or is_sector_regulation(text)):
+                if market_noise(text) or not (
+                    wants_macro_tier(text, extra=macro_extra)
+                    or is_sector_regulation(text)
+                ):
                     rules["off_topic_macro"].add(rid)
+                elif not pushed and (imp is None or imp <= threshold):
+                    rules["low_score"].add(rid)
                 continue
             base_tk = tku.split("~", 1)[0]
             if base_tk not in eff_cache:
@@ -249,7 +256,7 @@ def _dispatch_cli() -> None:
                      "title": raw or "", "snippet": snippet or ""},
                     meta, resolved) == "unrelated":
                 rules["unrelated"].add(rid)
-            elif not pushed and imp is not None and imp <= threshold:
+            elif not pushed and (imp is None or imp <= threshold):
                 rules["low_score"].add(rid)
         victims = sorted(set().union(*rules.values()))
         if preview:

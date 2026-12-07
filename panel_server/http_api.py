@@ -459,6 +459,17 @@ class Handler(BaseHTTPRequestHandler):
         err += e
         return ok, out, err
 
+    @staticmethod
+    def _firebase_sync_suffix(reconcile: bool = False) -> str:
+        """If Firebase hosting sync is active on the VM (web_sync_manifest.json
+        exists), push DB changes immediately so the hosted page doesn't lag
+        behind manual runs or purges until the next cron tick."""
+        rec = " --reconcile" if reconcile else ""
+        return (
+            " && if [ -f ~/web_sync_manifest.json ]; then "
+            f"python3 news_web.py --sync-firebase{rec} 2>&1 || true; fi"
+        )
+
     def _handle_run_now(self, snapshot: bool = False) -> None:
         zone = gcloud_cli.find_vm_zone()
         if not zone:
@@ -469,9 +480,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": why})
             return
         extra = " --snapshot" if snapshot else ""
+        sync = self._firebase_sync_suffix(reconcile=False)
         ok, out, err = gcloud_cli.run_gcloud(
             ["compute", "ssh", "--zone", zone, config_store.VM_NAME,
-             "--command", f"cd ~ && python3 news_updater.py --force{extra} 2>&1", "--quiet"],
+             "--command", f"cd ~ && python3 news_updater.py --force{extra} 2>&1{sync}", "--quiet"],
             timeout=1800,
         )
         self._send_json({"ok": ok, "error": self._ssh_err(ok, out, err), "output": out + err})
@@ -579,13 +591,14 @@ class Handler(BaseHTTPRequestHandler):
         if not zone:
             self._send_json({"ok": False, "error": "VM not found. Create the server first."})
             return
+        sync = self._firebase_sync_suffix(reconcile=True)
         ok, out, err = gcloud_cli.run_gcloud(
             ["compute", "ssh", "--zone", zone, config_store.VM_NAME,
-             "--command", "cd ~ && python3 news_updater.py --purge-junk 2>&1", "--quiet"],
-            timeout=120,
+             "--command", f"cd ~ && python3 news_updater.py --purge-junk 2>&1{sync}", "--quiet"],
+            timeout=180,
         )
         tail = (out + err).strip().splitlines()
-        tail = tail[-10:] if len(tail) > 10 else tail
+        tail = tail[-12:] if len(tail) > 12 else tail
         self._send_json({"ok": ok, "error": self._ssh_err(ok, out, err), "output": "\n".join(tail)})
 
     def _handle_purge_duplicates(self) -> None:
@@ -598,11 +611,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": error}, 400)
             return
         dry = bool((data or {}).get("dry"))
+        include_pushed = bool((data or {}).get("include_pushed"))
         flag = "--dry-run --purge-duplicates" if dry else "--purge-duplicates"
+        if include_pushed:
+            flag += " --include-pushed"
+        sync = "" if dry else self._firebase_sync_suffix(reconcile=True)
         ok, out, err = gcloud_cli.run_gcloud(
             ["compute", "ssh", "--zone", zone, config_store.VM_NAME,
-             "--command", f"cd ~ && python3 news_updater.py {flag} 2>&1", "--quiet"],
-            timeout=180,
+             "--command", f"cd ~ && python3 news_updater.py {flag} 2>&1{sync}", "--quiet"],
+            timeout=240,
         )
         tail = (out + err).strip().splitlines()
         tail = tail[-24:] if len(tail) > 24 else tail
@@ -621,9 +638,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         dry = bool((data or {}).get("dry"))
         flag = "--dry-run --regroup-events" if dry else "--regroup-events"
+        sync = "" if dry else self._firebase_sync_suffix(reconcile=True)
         ok, out, err = gcloud_cli.run_gcloud(
             ["compute", "ssh", "--zone", zone, config_store.VM_NAME,
-             "--command", f"cd ~ && python3 news_updater.py {flag} 2>&1", "--quiet"],
+             "--command", f"cd ~ && python3 news_updater.py {flag} 2>&1{sync}", "--quiet"],
             timeout=600,
         )
         tail = (out + err).strip().splitlines()
@@ -658,10 +676,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         mode = "--delete-news-pushed" if pushed else "--delete-news"
         arg = f"{ticker}|{source}|{item_hash}"
+        sync = self._firebase_sync_suffix(reconcile=False)
         ok, out, err = gcloud_cli.run_gcloud(
             ["compute", "ssh", "--zone", zone, config_store.VM_NAME,
-             "--command", f"cd ~ && python3 news_updater.py {mode}='{arg}' 2>&1", "--quiet"],
-            timeout=120,
+             "--command", f"cd ~ && python3 news_updater.py {mode}='{arg}' 2>&1{sync}", "--quiet"],
+            timeout=180,
         )
         text = (out + err).strip()
         deleted = 0

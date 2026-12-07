@@ -827,6 +827,48 @@ try:
 finally:
     cleanup_db(conn_yb, dbp_yb)
 
+# Regression: Simply Wall St fair-value template, Wang Yi diplomacy/Xinwen Lianbo macro noise,
+# non-China US export-control routing, and rescued-orphan zombie deletion.
+check("is_junk_content rejects Simply Wall St 'Could Trade Below Fair Value Today'",
+      nu.is_junk_content("LexinFintech Holdings (LX) Stock Could Trade Below Fair Value Today") is True)
+check("Diplomacy blurb with Wang Yi title '政治局委员' is NOT China macro",
+      not nu.is_macro("【中俄蒙将举行三国安全事务高级代表会晤】外交部发言人宣布：中共中央政治局委员、外交部长王毅将在北京会晤"))
+check("Xinwen Lianbo TV recap is flagged by market_noise",
+      nu.market_noise("【12月7日《新闻联播》主要内容】1.中共中央政治局召开会议 分析研究2027年经济工作") is True)
+check("Actual Politburo economic meeting still matches China macro",
+      nu.is_macro("中共中央政治局召开会议 分析研究2027年经济工作") is True)
+check("Non-China US export-control quote routes to global (not China macro)",
+      nu.news_tier("美国副总统万斯：将鼓励国会加强出口管制") == "global")
+
+# Rescued unscored row rejected by AI must be deleted from `news` (no Imp=NULL zombies)
+conn_z, dbp_z = make_mem_db()
+try:
+    now_z = datetime.now(nu.EASTERN).strftime("%Y-%m-%d %H:%M:%S")
+    conn_z.execute(
+        "INSERT INTO news (ticker, source, lang, item_hash, title_raw, importance, pushed, first_seen) "
+        "VALUES ('MACRO','Sina724','zh','z_hash_1','【12月7日《新闻联播》主要内容】',NULL,0,?)",
+        (now_z,),
+    )
+    conn_z.commit()
+    rescued_z = nu.rescue_orphans(conn_z, {"tickers": ["LX"]})
+    check("rescue_orphans picks up unscored MACRO row", len(rescued_z) == 1)
+    with patch.object(nu, "_chat", return_value='[{"number":1,"relevant":false,"title_en":"Xinwen","summary":"","category":"other","importance":1,"sentiment":"neutral","push":false,"duplicate_of":null,"known_event":false,"reason":"irrel","impact":""}]'):
+        nu.analyze_macro(rescued_z, {"tickers": ["LX"], "macro_translate": True},
+                         {"ai_api_key": "sk-test"}, conn_z, now_z, pseudo="MACRO")
+    left_z = conn_z.execute("SELECT COUNT(*) FROM news WHERE item_hash='z_hash_1'").fetchone()[0]
+    check("analyze_macro deletes rescued row when AI marks relevant=false (no NULL zombie)",
+          left_z == 0, f"left={left_z}")
+finally:
+    cleanup_db(conn_z, dbp_z)
+
+# news_web._detect_project reads _project persisted in manifest
+with tempfile.TemporaryDirectory() as td_nw:
+    db_nw = os.path.join(td_nw, "news.db")
+    with open(os.path.join(td_nw, "web_sync_manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump({"_project": "demo-fb-proj"}, fh)
+    check("news_web._detect_project recovers _project from manifest",
+          nw._detect_project(db_nw) == "demo-fb-proj", nw._detect_project(db_nw))
+
 print()
 print("=" * 72)
 print(f"RESULT: {'ALL CHECKS PASSED' if fail == 0 else str(fail) + ' FAILURE(S)'}")

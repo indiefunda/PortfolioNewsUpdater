@@ -896,10 +896,53 @@ def sync_firestore(db_path, project, dry_run=False, reconcile=False):
     # run retries next time instead of silently skipping those rows forever.
     manifest = dict(wanted)
     manifest["_meta"] = meta
+    manifest["_project"] = project
     with open(manifest_file, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh)
     print(f"  [firebase] synced. manifest -> {manifest_file}")
     return len(writes), len(deletes), unchanged
+
+
+def _detect_project(db_path):
+    """Best-effort GCP/Firebase project ID discovery for --sync-firebase.
+
+    Order: config_local.json['firebase_project'] -> previous manifest['_project']
+    -> .firebaserc default project -> GCE VM metadata server project-id.
+    """
+    cfg = load_config(db_path)
+    proj = str(cfg.get("firebase_project") or "").strip()
+    if proj:
+        return proj
+    manifest_file = _manifest_path(db_path)
+    try:
+        with open(manifest_file, encoding="utf-8-sig") as fh:
+            prev = json.load(fh)
+        if isinstance(prev, dict):
+            proj = str(prev.get("_project") or "").strip()
+            if proj:
+                return proj
+    except Exception:
+        pass
+    for rc_dir in (os.path.dirname(os.path.abspath(db_path)), BASE_DIR):
+        rc_path = os.path.join(rc_dir, ".firebaserc")
+        try:
+            with open(rc_path, encoding="utf-8-sig") as fh:
+                rc = json.load(fh)
+            proj = str(((rc or {}).get("projects") or {}).get("default") or "").strip()
+            if proj:
+                return proj
+        except Exception:
+            pass
+    try:
+        import requests
+        resp = requests.get(
+            "http://metadata.google.internal/computeMetadata/v1/project/project-id",
+            headers={"Metadata-Flavor": "Google"}, timeout=3)
+        if resp.status_code == 200 and resp.text.strip():
+            return resp.text.strip()
+    except Exception:
+        pass
+    return ""
 
 
 def main():
@@ -916,6 +959,8 @@ def main():
             project = a.split("=", 1)[1].strip()
 
     if "--sync-firebase" in sys.argv:
+        if not project or project.lower() == "auto":
+            project = _detect_project(db_path)
         if not project:
             print("Usage: python3 news_web.py --sync-firebase --project=PROJECT "
                   "[--db=PATH] [--dry-run] [--reconcile]")

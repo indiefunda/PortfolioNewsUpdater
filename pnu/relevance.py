@@ -569,7 +569,7 @@ def ingest_items(conn, all_new, source, items, ticker, since_dt, max_age_hours,
             # Qfin Holdings Class Action", "Lufax (LU) Stock Price, News, Quote &
             # History"). They were scoring 7 and reaching the digest, so they are
             # dropped here rather than stored and scored.
-            if is_junk_content(f"{item.get('title', '')} {item.get('title_en', '')}"):
+            if is_junk_content(item.get("title", "")) or is_junk_content(item.get("title_en", "")):
                 bump("junk_content")
                 continue
             # A headline that names a period which ended months ago is stale even if

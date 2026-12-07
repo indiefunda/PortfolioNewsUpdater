@@ -24,6 +24,7 @@ from pnu.dates import (
     _parse_pub,
 )
 from pnu.db import (
+    delete_rescued_rows,
     get_last_fetched,
     is_new,
     mark_seen,
@@ -192,6 +193,7 @@ WORLD_NOISE_PATTERNS = (
     r"选举|大选|就职|弹劾|辞职|组阁",
     r"军事|军舰|战机|武装|冲突|战争",
     r"球队|联赛|世界杯|奥运|比赛|夺冠",
+    r"新闻联播|战略安全磋商|外交与安全战略对话|安全事务高级代表会晤",
 )
 
 
@@ -298,7 +300,7 @@ FOREIGN_SUBJECT_PATTERNS = FOREIGN_CENTRAL_BANK_PATTERNS + [
 # two-distinct-hits test; these anchors are the China-specific policies.
 STRONG_MACRO_PATTERNS = [
     r"LPR", r"贷款市场报价利率", r"MLF", r"存款准备金",
-    r"特别国债", r"专项债", r"国常会", r"政治局",
+    r"特别国债", r"专项债", r"国常会", r"政治局(?:常委会|召开会议|会议)",
     r"中央经济工作会议", r"中央金融工作会议",
     r"助贷", r"网络小贷", r"网络小额贷款", r"互联网小额贷款",
     r"消费金融", r"金融监管总局", r"银保监会", r"国家金融监督管理总局",
@@ -341,10 +343,13 @@ CHINA_ANCHOR_PATTERNS = [
     r"人民币", r"A股", r"沪深", r"上证", r"深证", r"创业板", r"科创板",
     # Unambiguous China policy / regulatory / trade-friction anchors so China
     # policy headlines mentioning the US or another country stay in China macro
-    # (bare 财政部 is deliberately excluded so 美国财政部 remains foreign-only).
-    r"金融监管总局", r"银保监会", r"国家发改委", r"国常会", r"政治局",
+    # (bare 财政部 is deliberately excluded so 美国财政部 remains foreign-only,
+    # and bare 政治局 is excluded so 王毅's title "政治局委员" never matches).
+    r"金融监管总局", r"银保监会", r"国家发改委", r"国常会",
+    r"政治局(?:常委会|召开会议|会议)",
     r"中国财政部", r"中国证监会", r"中国证券监督管理委员会",
-    r"助贷", r"消费金融", r"实体清单", r"出口管制", r"反制关税",
+    r"助贷", r"消费金融", r"实体清单", r"反制关税",
+    r"(?:中国|中方|对华).{0,16}出口管制|出口管制.{0,16}(?:中国|中方|对华)",
     r"中国.{0,12}(?:关税|制裁|科技企业|半导体|芯片)",
 ]
 
@@ -890,6 +895,11 @@ NOTEWORTHY_MARKET_RE = re.compile("|".join(NOTEWORTHY_MARKET_PATTERNS),
                                   re.IGNORECASE)
 
 
+_TV_DIPLOMACY_NOISE_RE = re.compile(
+    r"新闻联播|战略安全磋商|外交与安全战略对话|安全事务高级代表会晤"
+)
+
+
 def market_noise(text):
     """
     True when an item is routine market chatter that should never be stored.
@@ -902,6 +912,8 @@ def market_noise(text):
     """
     if not text:
         return False
+    if _TV_DIPLOMACY_NOISE_RE.search(text):
+        return True
     # A headline that ENUMERATES PRICE MOVES is tape, whatever subject it also
     # name-drops. This must be checked before the noteworthy list, because such a
     # recap often carries policy-grade words as context ("...盘前跌3.05%...美国9月
@@ -1022,8 +1034,12 @@ def analyze_macro(macro_items, config, secrets, conn, run_start, pseudo="MACRO")
         store_cap = max(1, _cfg_int(config, "macro_store_max_per_run",
                                     MACRO_STORE_MAX_PER_RUN))
         kept.sort(key=lambda it: it.get("importance") or 0, reverse=True)
+        cap_dropped = []
         if len(kept) > store_cap:
+            cap_dropped = kept[store_cap:]
             kept = kept[:store_cap]
+        if rejected or cap_dropped:
+            delete_rescued_rows(conn, rejected + cap_dropped)
         if rejected or len(analyzed) != len(kept):
             print(f"  [{pseudo.lower()}] AI triage: {len(kept)} kept, "
                   f"{len(rejected)} irrelevant -> not stored.")
