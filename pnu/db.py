@@ -1,5 +1,7 @@
 """SQLite persistence: schema/migrations, seen/staging/news/pushed_stories, locking, pruning."""
 
+from __future__ import annotations
+
 from datetime import datetime, timedelta
 import base64
 import hashlib
@@ -8,6 +10,7 @@ import os
 import re
 import sqlite3
 import sys
+from typing import Any
 
 from pnu import state
 from pnu.config import (
@@ -35,7 +38,7 @@ from pnu.state import _cfg_int
 # ---------------------------------------------------------------------------
 # SQLite database: dedup ledger + the real news database
 # ---------------------------------------------------------------------------
-def _db():
+def _db() -> sqlite3.Connection:
     # WAL lets the panel's --dump-news/--dump-lookup read while a run is
     # writing, and a longer busy timeout avoids SQLITE_BUSY mid-run.
     # In --no-write mode we connect to an in-memory DB so even the file
@@ -229,7 +232,6 @@ _EVENT_PERIOD_PATTERNS = [
     (r"\b(december|dec)\s*31,?\s*(20\d{2})",
      lambda m: f"{m.group(2)}Q4"),
 ]
-_ORD_Q = {"first": "1", "second": "2", "third": "3", "fourth": "4"}
 # ORDER MATTERS: the first matching pattern names the event, so a specific
 # event must come before a general one ("...EGM to Extend Convertible Notes"
 # is a convertible-note event, not a generic EGM).
@@ -267,7 +269,7 @@ def _event_period(title):
     return None
 
 
-def event_key(item):
+def event_key(item: dict[str, Any]) -> str | None:
     """
     A stable key for the corporate EVENT behind an item, or None.
 
@@ -284,7 +286,7 @@ def event_key(item):
     return None
 
 
-def canonical_url(item):
+def canonical_url(item: dict[str, Any]) -> str:
     """
     The real article URL behind a Google News RSS link, when recoverable.
 
@@ -311,7 +313,7 @@ def canonical_url(item):
     return max(found, key=len).decode("utf-8", "replace").rstrip("\\\x01\x02\x03 ")
 
 
-def story_key(item):
+def story_key(item: dict[str, Any]) -> str:
     """
     Stable key for the repeat gate.
 
@@ -363,7 +365,7 @@ def _domain_of(url):
     return m.group(1).lower().removeprefix("www.")
 
 
-def record_pushed_stories(conn, items, now=None):
+def record_pushed_stories(conn: sqlite3.Connection, items: list[dict[str, Any]], now: datetime | None = None) -> None:
     """Remember the stories just pushed (the repeat AND event gates' memory)."""
     if state.NO_WRITE or conn is None or not items:
         return
@@ -445,7 +447,7 @@ def _story_already_pushed(conn, item, now, event_window_days=None):
     return False
 
 
-def get_last_fetched(conn, ticker, source):
+def get_last_fetched(conn: sqlite3.Connection, ticker: str, source: str) -> str | None:
     """Return the last-fetched timestamp for this ticker/source, or None."""
     cur = conn.execute(
         "SELECT fetched_at FROM last_fetched WHERE ticker=? AND source=?",
@@ -455,7 +457,7 @@ def get_last_fetched(conn, ticker, source):
     return row[0] if row else None
 
 
-def set_last_fetched(conn, ticker, source, when):
+def set_last_fetched(conn: sqlite3.Connection, ticker: str, source: str, when: str) -> None:
     """Record that this ticker/source was fetched at 'when' (ISO string)."""
     if state.NO_WRITE:
         return
@@ -466,7 +468,7 @@ def set_last_fetched(conn, ticker, source, when):
     conn.commit()
 
 
-def item_hash(source, item_id, title=None):
+def item_hash(source: str, item_id: Any, title: Any = None) -> str:
     """
     A stable hash for an item so we can detect what's new vs already seen.
 
@@ -486,7 +488,7 @@ def _hash_of(item):
     return h if h else item_hash(item["source"], item["id"], item.get("title", ""))
 
 
-def is_new(conn, ticker, source, item_id, title):
+def is_new(conn: sqlite3.Connection, ticker: str, source: str, item_id: Any, title: Any) -> bool:
     """Return True if this item has not been seen before."""
     h = item_hash(source, item_id, title)
     cur = conn.execute(
@@ -496,7 +498,7 @@ def is_new(conn, ticker, source, item_id, title):
     return cur.fetchone() is None
 
 
-def mark_seen(conn, ticker, source, item_id, title, url):
+def mark_seen(conn: sqlite3.Connection, ticker: str, source: str, item_id: Any, title: Any, url: Any) -> None:
     if state.NO_WRITE:
         return
     h = item_hash(source, item_id, title)
@@ -512,7 +514,7 @@ def mark_seen(conn, ticker, source, item_id, title, url):
 # A US-style ticker symbol. Used to decide whether EDGAR is worth a request at
 # all: a Hong Kong, Shanghai, Tokyo or London symbol has no US filings.
 
-def stage_item(conn, item):
+def stage_item(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
     """
     Land a fetched item in the STAGING area (not in `news` yet).
 
@@ -626,7 +628,7 @@ def _event_groups(items, drop_known=True):
     return canonical, dropped
 
 
-def promote_run(conn, items, run_id=None, tickers=None, staging_ids=None):
+def promote_run(conn: sqlite3.Connection, items: list[dict[str, Any]], run_id: str | None = None, tickers: Any = None, staging_ids: list[Any] | None = None) -> tuple[int, int, int]:
     """
     Promote the canonical item of each event into `news`; drop its copies.
 
@@ -664,7 +666,7 @@ def promote_run(conn, items, run_id=None, tickers=None, staging_ids=None):
         sup_ids = {int(sid) for it in (items or [])
                    for sid in (it.get("_superseded_staging_ids") or []) if sid}
         ids = sorted({int(sid) for sid in (staging_ids or []) if sid}
-                     | {int(it.get("_staging_id")) for it in (items or [])
+                     | {int(it["_staging_id"]) for it in (items or [])
                         if it.get("_staging_id")}
                      | sup_ids)
         handled_tickers = sorted({str(t) for t in (tickers or []) if t}
@@ -689,7 +691,7 @@ def promote_run(conn, items, run_id=None, tickers=None, staging_ids=None):
     return len(canonical), copies, known
 
 
-def promote_stale_staging(conn, keep_hours=48, current_run_id=None):
+def promote_stale_staging(conn: sqlite3.Connection, keep_hours: int = 48, current_run_id: str | None = None) -> int:
     """
     Recover a run that died between staging and promotion.
 
@@ -738,7 +740,7 @@ def promote_stale_staging(conn, keep_hours=48, current_run_id=None):
     return promoted
 
 
-def prune_staging(conn, days=3, promoted_hours=24):
+def prune_staging(conn: sqlite3.Connection, days: int = 3, promoted_hours: int = 24) -> int:
     """
     Rolling clean-up for the temporary landing area.
 
@@ -761,7 +763,7 @@ def prune_staging(conn, days=3, promoted_hours=24):
         return 0
 
 
-def insert_news(conn, item):
+def insert_news(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
     """Store a brand-new item in the news database (raw form, pre-AI)."""
     if state.NO_WRITE:
         return
@@ -787,7 +789,7 @@ def insert_news(conn, item):
     conn.commit()
 
 
-def update_news_ai(conn, item):
+def update_news_ai(conn: sqlite3.Connection, item: dict[str, Any]) -> None:
     """Write the AI-enriched fields (translation, summary, score, ...) back."""
     if state.NO_WRITE:
         return
@@ -808,7 +810,7 @@ def update_news_ai(conn, item):
     conn.commit()
 
 
-def mark_pushed(conn, item, pushed, delivery_failed=False):
+def mark_pushed(conn: sqlite3.Connection, item: dict[str, Any], pushed: bool | int, delivery_failed: bool = False) -> None:
     """Set the pushed flag (1 = went to the Telegram digest) and retry flag."""
     if state.NO_WRITE:
         return
@@ -828,7 +830,7 @@ def mark_pushed(conn, item, pushed, delivery_failed=False):
     conn.commit()
 
 
-def persist_push_state(conn, pending, delivered, now=None, failed_sections=None):
+def persist_push_state(conn: sqlite3.Connection, pending: dict[str, Any], delivered: set[str], now: datetime | None = None, failed_sections: set[str] | None = None) -> int:
     """
     Write delivery state ONLY for the sections Telegram actually accepted.
 
@@ -860,7 +862,7 @@ def persist_push_state(conn, pending, delivered, now=None, failed_sections=None)
     return sent
 
 
-def rescue_failed_deliveries(conn, config):
+def rescue_failed_deliveries(conn: sqlite3.Connection, config: dict[str, Any]) -> list[dict[str, Any]]:
     """Re-queue previously AI-scored rows whose Telegram delivery failed.
 
     Preserves their existing AI score/summary so retries cost zero LLM tokens.
@@ -920,7 +922,7 @@ def rescue_failed_deliveries(conn, config):
     return items
 
 
-def list_news(conn, ticker=None, limit=300):
+def list_news(conn: sqlite3.Connection, ticker: str | None = None, limit: int = 300) -> list[dict[str, Any]]:
     """Return stored news (last ~3 weeks) as a list of dicts for browsing.
 
     Includes `item_hash` so the panel can delete an individual row (the hash is
@@ -949,8 +951,8 @@ def list_news(conn, ticker=None, limit=300):
     return [dict(zip(cols, r)) for r in rows]
 
 
-def delete_news_item(conn, ticker, source="", item_hash="", title="", url="",
-                     keep_ledger=False):
+def delete_news_item(conn: sqlite3.Connection, ticker: str, source: str = "", item_hash: str = "", title: str = "", url: str = "",
+                     keep_ledger: bool = False) -> dict[str, Any]:
     """
     Delete ONE stored news row, plus (by default) the repeat-gate memory it
     created.
@@ -965,7 +967,7 @@ def delete_news_item(conn, ticker, source="", item_hash="", title="", url="",
     sends), else by an exact title/URL match so a hand-typed call still works.
     Returns a dict describing what was removed.
     """
-    result = {"deleted": 0, "ledger_removed": 0}
+    result: dict[str, Any] = {"deleted": 0, "ledger_removed": 0}
     where, params = "", []
     if item_hash:
         where = "ticker=? AND source=? AND item_hash=?"
@@ -1032,7 +1034,7 @@ def delete_news_item(conn, ticker, source="", item_hash="", title="", url="",
     return result
 
 
-def acquire_run_lock():
+def acquire_run_lock() -> tuple[str, Any]:
     """
     Take an exclusive lock so two updater processes cannot run at once.
 
@@ -1088,7 +1090,7 @@ def acquire_run_lock():
 PSEUDO_TICKERS = ("MACRO", "GLOBAL")
 
 
-def ticker_is_current(ticker, configured):
+def ticker_is_current(ticker: Any, configured: Any) -> bool:
     """
     True when a stored row belongs to the current watchlist.
 
@@ -1108,7 +1110,7 @@ def ticker_is_current(ticker, configured):
     return False
 
 
-def prune_unconfigured_tickers(conn, configured, dry_run=False):
+def prune_unconfigured_tickers(conn: sqlite3.Connection, configured: Any, dry_run: bool = False) -> dict[str, int]:
     """
     Delete stored rows that belong to a ticker no longer in the watchlist.
 
@@ -1151,7 +1153,7 @@ def prune_unconfigured_tickers(conn, configured, dry_run=False):
     return removed
 
 
-def prune_db(conn, config=None):
+def prune_db(conn: sqlite3.Connection, config: dict[str, Any] | None = None) -> tuple[int, bool]:
     """
     Rolling cleanup, run on every run:
       - DELETE news rows older than NEWS_RETENTION_DAYS (default 21) so the DB
@@ -1218,7 +1220,7 @@ def prune_db(conn, config=None):
 # ---------------------------------------------------------------------------
 # Orphan rescue: recover items a crashed run stored but never pushed
 # ---------------------------------------------------------------------------
-def rescue_orphans(conn, config):
+def rescue_orphans(conn: sqlite3.Connection, config: dict[str, Any]) -> list[dict[str, Any]]:
     """
     Recovery pass for the mark-seen-before-push gap: items are marked seen and
     stored in `news` during the fetch loop, but only AI-analyzed and pushed
@@ -1309,7 +1311,7 @@ def rescue_orphans(conn, config):
 SEMANTIC_DEDUP_HISTORY = 20
 
 
-def get_recent_pushed_titles(conn, ticker, limit=SEMANTIC_DEDUP_HISTORY):
+def get_recent_pushed_titles(conn: sqlite3.Connection, ticker: str, limit: int = SEMANTIC_DEDUP_HISTORY) -> list[str]:
     """
     The "ALREADY REPORTED TO THE USER" history for one ticker, newest first.
 
@@ -1334,8 +1336,8 @@ def get_recent_pushed_titles(conn, ticker, limit=SEMANTIC_DEDUP_HISTORY):
     return [f"{r[0]}  [sent {str(r[1])[:10]}]" for r in rows if r[0]]
 
 
-def get_recent_macro_titles(conn, ticker="MACRO", days=7,
-                            limit=SEMANTIC_DEDUP_HISTORY):
+def get_recent_macro_titles(conn: sqlite3.Connection, ticker: str = "MACRO", days: int = 7,
+                            limit: int = SEMANTIC_DEDUP_HISTORY) -> list[str]:
     """
     Recent stored/pushed titles for the MACRO / GLOBAL tiers (newest first).
 

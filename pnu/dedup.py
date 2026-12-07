@@ -673,7 +673,7 @@ def _host_of(url):
     except ValueError:
         host = ""
     if not host and "://" not in text:
-        authority = re.split(r"[/?#]", text, 1)[0]
+        authority = re.split(r"[/?#]", text, maxsplit=1)[0]
         authority = authority.rsplit("@", 1)[-1]          # drop user:pass@
         if authority.startswith("["):                      # IPv6 literal
             host = authority.split("]", 1)[0] + "]"

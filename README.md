@@ -153,3 +153,21 @@ Full details, troubleshooting and all knobs: **GUIDE-NEWS.md**.
   closed. See SETUP-WEB.md step 9 before deploying the rules.
 - Run `--dry-run` freely: it makes **no paid calls at all** (no Tavily, EXA or
   DeepSeek requests) and writes nothing.
+
+---
+
+## Project structure
+
+- `news_updater.py` — thin CLI entrypoint and facade over the **`pnu/`** package:
+  - `pnu/models.py`, `pnu/state.py`, `pnu/config.py`, `pnu/dates.py` — typed schemas, runtime state, defaults, and date/freshness gates.
+  - `pnu/db.py`, `pnu/dedup.py`, `pnu/relevance.py`, `pnu/discovery.py`, `pnu/history.py` — SQLite persistence, deduplication, entity matching, company discovery, and run history.
+  - `pnu/fetchers/` (`sec.py`, `hkex.py`, `rss.py`, `china.py`, `search.py`) — SEC EDGAR, HKEX, RSS/Google News/Yahoo/Seeking Alpha/Substack, Eastmoney/Guba/Baidu/7x24 wires, and budgeted Tavily/EXA/DeepSeek Search.
+  - `pnu/ai.py`, `pnu/macro.py`, `pnu/adhoc.py`, `pnu/telegram.py`, `pnu/cli.py`, `pnu/pipeline.py` — LLM scoring/translation, macro/sector tiers, ad-hoc deep search, Telegram formatting, CLI flags, and pipeline orchestration.
+- `cloud_manager.py` — thin entrypoint for the local control panel (`panel_server/` backend + `panel/index.html`, `panel/panel.css`, `panel/panel.js` UI assets).
+- `news_web.py` + `web/` — self-contained static builder & Firestore sync for the hosted read-only archive.
+- `pyproject.toml` + `_audit/` — static checks (`ruff`, `mypy`, `node --check`) and offline regression suites:
+  ```bash
+  python3 _audit/check_static.py   # ruff + mypy + JS syntax check
+  python3 _audit/run_all.py        # full offline audit suite
+  ```
+

@@ -118,8 +118,8 @@ def _write_json(path: str, data: Any) -> None:
     read-only introspection): two writers sharing that name can publish each
     other's half-written buffer, and _read_json swallows the parse error and
     returns {} - which silently resets company_lookup.json and re-buys discovery
-    for every ticker. cloud_manager._write_json already uses mkstemp for exactly
-    this reason."""
+    for every ticker. panel_server.config_store._write_json already uses mkstemp
+    for exactly this reason."""
     directory = os.path.dirname(os.path.abspath(path)) or "."
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-write-", suffix=".json")
     try:

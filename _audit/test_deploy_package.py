@@ -65,9 +65,16 @@ with tempfile.TemporaryDirectory() as stage_dir:
           not any("__pycache__" in m or m.endswith(".pyc") for m in tar_members),
           str([m for m in tar_members if "__pycache__" in m or m.endswith(".pyc")]))
     ssh_cmds = [" ".join(c) for c in captured_cmds if c[:2] == ["compute", "ssh"]]
-    check("VM unpacks pnu/ atomically via pnu.new -> mv pnu.new/pnu pnu",
-          any("pnu.new" in c and "mv pnu.new/pnu pnu" in c for c in ssh_cmds),
+    check("VM unpacks pnu/ atomically via pnu.new + pnu.old -> mv pnu.new/pnu pnu",
+          any("pnu.new" in c and "pnu.old" in c and "mv pnu.new/pnu pnu" in c for c in ssh_cmds),
           str(ssh_cmds))
+    pnu_unpack_idx = next((i for i, c in enumerate(captured_cmds)
+                           if c[:2] == ["compute", "ssh"] and "mv pnu.new/pnu pnu" in " ".join(c)), -1)
+    nu_scp_idx = next((i for i, c in enumerate(captured_cmds)
+                       if c[:2] == ["compute", "scp"] and c[4].endswith("news_updater.py")), -1)
+    check("pnu/ is unpacked BEFORE news_updater.py is copied (no broken-import window)",
+          0 <= pnu_unpack_idx < nu_scp_idx,
+          f"pnu_unpack_idx={pnu_unpack_idx} nu_scp_idx={nu_scp_idx}")
 
     # 3. Copy news_updater.py next to unpacked pnu/ in isolated dir and run setup_cloud.sh's exact import check
     shutil.copy2(os.path.join(ROOT, "news_updater.py"), os.path.join(stage_dir, "news_updater.py"))

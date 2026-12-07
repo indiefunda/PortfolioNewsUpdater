@@ -1,5 +1,7 @@
 """RSS, Google News (EN/ZH), Yahoo Finance, Seeking Alpha, and Substack fetchers."""
 
+from __future__ import annotations
+
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import sys
@@ -8,6 +10,7 @@ import urllib.parse
 
 import feedparser
 import requests
+from typing import Any
 
 from pnu import state
 from pnu.config import (
@@ -40,7 +43,7 @@ GOOGLE_NEWS_EDITIONS_ZH = (
 # ---------------------------------------------------------------------------
 # Ticker-scoped English primary RSS feeds (Yahoo Finance + Seeking Alpha)
 # ---------------------------------------------------------------------------
-def fetch_yahoo_rss(ticker, since_dt=None):
+def fetch_yahoo_rss(ticker: str, since_dt: datetime | None = None) -> list[dict[str, Any]] | None:
     """Yahoo Finance per-ticker headline RSS (PR wires, earnings, Nasdaq notices)."""
     sym = str(ticker or "").strip().upper()
     if not sym:
@@ -50,7 +53,7 @@ def fetch_yahoo_rss(ticker, since_dt=None):
     return fetch_rss(url, sym, since_dt, source="YahooFinance", lang="en")
 
 
-def fetch_seeking_alpha_rss(ticker, since_dt=None):
+def fetch_seeking_alpha_rss(ticker: str, since_dt: datetime | None = None) -> list[dict[str, Any]] | None:
     """Seeking Alpha per-ticker combined RSS (breaking flashes, earnings, transcripts)."""
     sym = str(ticker or "").strip().upper()
     if not sym or not US_SYMBOL_RE.match(sym):
@@ -63,7 +66,7 @@ def fetch_seeking_alpha_rss(ticker, since_dt=None):
 # ---------------------------------------------------------------------------
 
 
-def fetch_rss(url, ticker, since_dt=None, source="RSS", lang="en"):
+def fetch_rss(url: str, ticker: str, since_dt: datetime | None = None, source: str = "RSS", lang: str = "en") -> list[dict[str, Any]] | None:
     """
     Fetch + parse an RSS/Atom feed. Uses requests (with a timeout!) instead of
     feedparser's own fetch, because feedparser silently returns an empty feed
@@ -170,7 +173,7 @@ def fetch_rss(url, ticker, since_dt=None, source="RSS", lang="en"):
         return None
 
 
-def google_news_url(query, lang="en", edition=None):
+def google_news_url(query: str, lang: str = "en", edition: tuple[str, str, str] | None = None) -> str:
     """Google News RSS URL. For zh we force Chinese results (hl/gl/ceid)."""
     q = urllib.parse.quote_plus(query)
     if lang == "zh":
@@ -180,7 +183,7 @@ def google_news_url(query, lang="en", edition=None):
     return f"https://news.google.com/rss/search?q={q}"
 
 
-def fetch_google_news_zh(query, ticker, since_dt, source="GoogleNewsZH", editions=None):
+def fetch_google_news_zh(query: str, ticker: str, since_dt: datetime | None, source: str = "GoogleNewsZH", editions: Any = None) -> list[dict[str, Any]] | None:
     """
     Merge the Chinese Google News editions, newest first.
 
@@ -212,7 +215,7 @@ def fetch_google_news_zh(query, ticker, since_dt, source="GoogleNewsZH", edition
     return out
 
 
-def substack_query_for_ticker(meta, en_terms, ticker):
+def substack_query_for_ticker(meta: dict[str, Any] | None, en_terms: list[str], ticker: str) -> str:
     """
     Build a strict `site:substack.com` Google News RSS query for one ticker.
 

@@ -1,10 +1,13 @@
 """SEC EDGAR filing fetcher (official JSON + edgartools) and weekly ticker validation."""
 
+from __future__ import annotations
+
 from datetime import datetime, timedelta
 import re
 import sys
 
 import requests
+from typing import Any
 
 from pnu import state
 from pnu.config import (
@@ -86,7 +89,7 @@ def _extract_sec_substance(form, text):
     return "", ""
 
 
-def fetch_sec_exhibit_text(filing_url, max_chars=3000, timeout=20):
+def fetch_sec_exhibit_text(filing_url: str, max_chars: int = 3000, timeout: int = 20) -> str:
     """
     Press-release text (EX-99.x) from a filing folder, via the folder's
     index.json. Returns '' when there is nothing usable.
@@ -255,7 +258,7 @@ def _fetch_sec_filings_json(ticker, since_dt, conn=None):
     return items
 
 
-def fetch_sec_filings(ticker, since_dt, conn=None):
+def fetch_sec_filings(ticker: str, since_dt: datetime | None, conn: Any = None) -> list[dict[str, Any]] | None:
     """
     SEC filings for this ticker filed since since_dt.
 
@@ -331,7 +334,7 @@ def fetch_sec_filings(ticker, since_dt, conn=None):
 
 
 
-def sec_validate_due():
+def sec_validate_due() -> bool:
     """Run the (informational) SEC coverage check at most once a week -
     it costs one EDGAR request per ticker, which adds up at 15 tickers."""
     data = _read_json(state.SEC_VALIDATE_FILE, {})
@@ -345,7 +348,7 @@ def sec_validate_due():
         return True
 
 
-def validate_sec_tickers(tickers):
+def validate_sec_tickers(tickers: list[str]) -> set[str]:
     """Log which tickers resolve in SEC EDGAR (non-fatal)."""
     if not state.SEC_AVAILABLE:
         print("  [warn] edgartools not installed - skipping SEC coverage check.")

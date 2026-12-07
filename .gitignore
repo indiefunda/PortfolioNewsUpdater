@@ -5,6 +5,8 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.mypy_cache/
+.ruff_cache/
 
 # Secrets (never commit your API key or Telegram token)
 secrets_local.json
@@ -65,8 +67,7 @@ _*.db-wal
 #   news.db / news.db-shm / news.db-wal  snapshot of the real news database
 #   company_lookup.json                  names/subsidiaries of YOUR tickers
 #   config_local.json                    YOUR tickers/holdings
-#   exa_usage.json
-deepseek_usage.json / tavily_usage.json   your API spend
+#   exa_usage.json / deepseek_usage.json / tavily_usage.json   your API spend
 #   *.before-*.py                        large pre-change backups
 _audit/*
 # --- private data and scratch (never commit) ---
@@ -76,7 +77,7 @@ _audit/news.db-wal
 _audit/company_lookup.json
 _audit/config_local.json
 _audit/exa_usage.json
-deepseek_usage.json
+_audit/deepseek_usage.json
 _audit/tavily_usage.json
 _audit/news_run_history.json
 _audit/*.before-*.py

@@ -1,10 +1,13 @@
 """OpenAI-compatible LLM chat wrapper, batched news analysis, event regrouping, and translation."""
 
+from __future__ import annotations
+
 from datetime import datetime
 import json
 import re
 import sys
 import time
+from typing import Any
 
 import requests
 
@@ -52,7 +55,7 @@ def _is_retryable(resp):
     return resp.status_code in (429,) or resp.status_code >= 500
 
 
-def _chat(base, model, key, system, user, timeout=60, allow_ai=False):
+def _chat(base: str, model: str, key: str, system: str, user: str, timeout: int = 60, allow_ai: bool = False) -> str | None:
     """One chat completion call with retry for transient failures."""
     # --no-write (and therefore --dry-run) must not SPEND either. Tavily and EXA
     # already refuse, but the AI call did not, so the "free" test command was the
@@ -136,8 +139,8 @@ def _parse_json_array(content):
 # ---------------------------------------------------------------------------
 # AI analysis: one batched call per ticker (translate + summarize + score)
 # ---------------------------------------------------------------------------
-def ai_analyze(items, config, secrets, meta_map, conn=None, run_start=None,
-               prompt_mode=None, prompt_extra=""):
+def ai_analyze(items: list[dict[str, Any]], config: dict[str, Any], secrets: dict[str, Any], meta_map: dict[str, Any], conn: Any = None, run_start: str | None = None,
+               prompt_mode: str | None = None, prompt_extra: str = "") -> list[dict[str, Any]]:
     """
     For each ticker, ONE batched AI call that:
       - translates titles to English,
@@ -505,8 +508,8 @@ def ai_analyze(items, config, secrets, meta_map, conn=None, run_start=None,
                   f"{n_known} known/recycled + {n_irrel} irrelevant (not pushed).")
     return enriched
 
-def regroup_events(conn, ticker=None, dry_run=True, config=None, secrets=None,
-                   max_rows=60):
+def regroup_events(conn: Any, ticker: str | None = None, dry_run: bool = True, config: dict[str, Any] | None = None, secrets: dict[str, Any] | None = None,
+                   max_rows: int = 60) -> tuple[list[dict[str, Any]], list[Any], str]:
     """
     Collapse the ARCHIVE's same-event rows with the AI (one call per ticker).
 
@@ -525,7 +528,6 @@ def regroup_events(conn, ticker=None, dry_run=True, config=None, secrets=None,
     if not key:
         return [], [], "no AI key configured"
     config = config or {}
-    from typing import Any
     sql = ("SELECT id, ticker, COALESCE(NULLIF(title_raw,''), title_en), importance,"
            " pushed, first_seen FROM news")
     params: tuple[Any, ...] = ()
@@ -589,7 +591,7 @@ def regroup_events(conn, ticker=None, dry_run=True, config=None, secrets=None,
         conn.commit()
     return groups, victims, ""
 
-def translate_titles(texts, config, secrets, chunk=25):
+def translate_titles(texts: list[str], config: dict[str, Any], secrets: dict[str, Any], chunk: int = 25) -> list[str]:
     """
     Translate a list of Chinese headlines to English in as few AI calls as
     possible: one JSON round-trip per `chunk` headlines (measured: 12 headlines
@@ -640,8 +642,8 @@ def translate_titles(texts, config, secrets, chunk=25):
     return out
 
 
-def translate_stored_news(conn, config, secrets, limit=200, pushed_only=False,
-                          ticker=None, dry_run=False):
+def translate_stored_news(conn: Any, config: dict[str, Any], secrets: dict[str, Any], limit: int = 200, pushed_only: bool = False,
+                          ticker: str | None = None, dry_run: bool = False) -> tuple[int, int]:
     """
     Backfill English titles for stored rows that never got one.
 

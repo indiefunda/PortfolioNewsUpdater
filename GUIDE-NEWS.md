@@ -80,15 +80,25 @@ Search** — still enough to find the company and its brands.
    substance, not just the form name. (Chinese ADRs are foreign private
    issuers: they file 6-K/20-F, not 8-K/10-K, and don't file Form 4 — form 3
    catches new insiders.)
-2. **Google News zh-CN** — searches the company's **Chinese name and its
-   subsidiaries** (e.g. LX → `乐信 OR 分期乐 OR 桔子理财`)
-3. **Eastmoney (东方财富)** — Chinese financial news search API, one query per
+2. **HKEX official filings** — direct filings from HKEXnews for dual-listed
+   Chinese ADRs (`03660.HK`, `06623.HK`, etc.) and Hong Kong stocks (resolves
+   `hk_code` to HKEX's internal `stockId` and skips routine next-day/monthly
+   boilerplate).
+3. **Yahoo Finance, Seeking Alpha & Substack RSS** — ticker-scoped English
+   primary feeds (PR wires, earnings releases, transcripts, and configured
+   `substack_feeds` matched strictly per ticker).
+4. **Eastmoney 股吧 (Guba)** — per-stock Chinese message board / news posts
+   filtered to official/news accounts and matched against the company's Chinese
+   terms.
+5. **Google News zh-CN / zh-HK** — searches the company's **Chinese name and
+   its subsidiaries** (e.g. LX → `乐信 OR 分期乐 OR 桔子理财`)
+6. **Eastmoney (东方财富)** — Chinese financial news search API, one query per
    Chinese name/subsidiary
-4. **Eastmoney / Sina 7x24 fast-news wires** — the real-time Chinese
+7. **Eastmoney / Sina 7x24 fast-news wires** — the real-time Chinese
    financial "tape" (东财快讯 + 新浪7x24). Fetched once per run, filtered by
    each ticker's Chinese names/subsidiaries — this is where the alpha breaks
    first, before search engines even index it
-5. **EXA (neural search)** — *semantic* search: finds pages ABOUT the
+8. **EXA (neural search)** — *semantic* search: finds pages ABOUT the
    concept, not just containing the keywords. Used three ways: per-ticker
    **big/impact news**, the **macro tier** (semantic — "助贷的生死时刻" style
    coverage, no regex needed), and **company discovery** (finds related
@@ -100,22 +110,22 @@ Search** — still enough to find the company and its brands.
    company: its neural query pulled in the whole sector, so a paid credit per
    ticker per run bought almost nothing. What still runs is EXA for the
    **macro tier** and for **discovery**, where it genuinely earns its keep.
-6. **Baidu News** — best-effort Chinese news search (off by default: Baidu
+9. **Baidu News** — best-effort Chinese news search (off by default: Baidu
    serves a CAPTCHA to server IPs, so it rarely returns anything — you can
    re-enable it via `sources.baidu`)
-7. **Tavily** — agent-grade news search (free plan: 1,000 credits/month;
-   budgeted hard: max 30/day, max 900/month, and skipped entirely for a
-   ticker when the free sources already found enough items that run)
-8. **DeepSeek Search** (paid, ~$0.30/month; budgeted: max 100/day,
-   2,000/month) — DeepSeek's in-house search engine, the **only paid source
-   with its own Chinese index**. Runs in parallel (one query per ticker, plus
-   a macro query), so it keeps working when Tavily/EXA hit their caps. Chinese
-   tickers query `<name> 新闻 after:<date> lang:zh`; English ones use the short
-   name (`Toyota news after:…`). $0.75 per 1,000 **successful** searches —
-   empty results are free. See the budget section below
-9. **Google News EN** — kept as a low-priority backup, but now also searches
-   the company's English brand names (e.g. Fenqile, Temu)
-10. **Google News `site:`** — searches the company's OWN discovered websites
+10. **Tavily** — agent-grade news search (free plan: 1,000 credits/month;
+    budgeted hard: max 30/day, max 900/month, and skipped entirely for a
+    ticker when the free sources already found enough items that run)
+11. **DeepSeek Search** (paid, ~$0.30/month; budgeted: max 100/day,
+    2,000/month) — DeepSeek's in-house search engine, the **only paid source
+    with its own Chinese index**. Runs in parallel (one query per ticker, plus
+    a macro query), so it keeps working when Tavily/EXA hit their caps. Chinese
+    tickers query `<name> 新闻 after:<date> lang:zh`; English ones use the short
+    name (`Toyota news after:…`). $0.75 per 1,000 **successful** searches —
+    empty results are free. See the budget section below
+12. **Google News EN** — kept as a low-priority backup, but now also searches
+    the company's English brand names (e.g. Fenqile, Temu)
+13. **Google News `site:`** — searches the company's OWN discovered websites
     (official site, news page, subsidiary sites) so official announcements and
     press releases are caught even when no news outlet covers them. Note: the
     news index covers publishers far better than corporate IR pages, so expect
@@ -318,7 +328,8 @@ Checklist for a swap:
      `push_min_score` is **only read in `score` mode** — the panel greys the box
      out in `all` mode for that reason. `max_digest_items` caps the digest.
    - **Upload config to server** — this is the one step that ships everything:
-     it copies `news_updater.py` / `news_web.py` / your config + keys to the VM
+     it uploads and atomically unpacks the `pnu/` package, copies
+     `news_updater.py` / `news_web.py` / your config + keys to the VM
      **and re-runs the setup script there**, reinstalling the schedule. It takes
      2–5 minutes (apt + pip run on the VM) and the **Configuration** tab shows a
      live timer plus the command output, so you can see it start and finish.
@@ -759,8 +770,8 @@ Your **AI key**, **Telegram token**, and **Tavily key** live in
 Your **tickers/holdings** live in `config_local.json` (also git-ignored; the
 repo ships a blank `config_local.example.json` template). Runtime data —
 `news.db`, `company_lookup.json`, `tavily_usage.json`, `exa_usage.json`,
-`news_run_history.json`, `sec_validate.json`, `news_updater.lock`,
-`panel_url.txt` — is git-ignored too.
+`deepseek_usage.json`, `news_run_history.json`, `sec_validate.json`,
+`news_updater.lock`, `panel_url.txt`, `web_url.txt` — is git-ignored too.
 
 The panel itself is hardened: it binds to `127.0.0.1` only, rejects any request
 whose `Host` is not localhost or whose `Origin` is cross-site, makes all
@@ -800,14 +811,16 @@ those jobs running.
 ## Checking your changes before shipping them
 
 ```bash
-python _audit/run_all.py          # 18 offline checks, one verdict (add --net for AI tests)
+python _audit/check_static.py     # ruff + mypy + JS syntax check
+python _audit/run_all.py          # 45 offline checks, one verdict (add --net for AI tests)
 ```
 
-Runs every test suite, the panel structure/JS/DOM-id/batch-file checkers and the
-documentation check. It verifies the **exit code of each script *and* scans its
-output for failure markers**, because two suites here used to print
-`RESULT: N FAILURE(S)` while still exiting `0` — so a green run could hide a
-real failure.
+Runs every test suite, static analysis (`ruff`, `mypy`, `node --check`), the
+panel structure/JS/DOM-id/batch-file/line-ending checkers, VM deploy-package
+verification, and the documentation check. It verifies the **exit code of each
+script *and* scans its output for failure markers**, because two suites here
+used to print `RESULT: N FAILURE(S)` while still exiting `0` — so a green run
+could hide a real failure.
 
 ## How the schedule stays reliable across DST
 

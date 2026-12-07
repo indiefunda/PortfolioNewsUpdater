@@ -1,11 +1,14 @@
 """HKEX official filing lookup and fetcher for dual-listed Chinese ADRs / HK stocks."""
 
+from __future__ import annotations
+
 from datetime import datetime, timedelta
 import json
 import re
 import sys
 
 import requests
+from typing import Any
 
 from pnu import state
 from pnu.config import (
@@ -40,7 +43,7 @@ HKEX_ROUTINE_RE = re.compile(
     re.IGNORECASE,
 )
 
-def resolve_hkex_stock(hk_code="", ticker="", name_zh="", raise_on_error=False):
+def resolve_hkex_stock(hk_code: str = "", ticker: str = "", name_zh: str = "", raise_on_error: bool = False) -> tuple[str, str, str] | None:
     """Resolve an HKEX 5-digit code (e.g. '03660') to (stockId, code, name)."""
     code = re.sub(r"\D", "", str(hk_code or ""))
     if not code and ticker:
@@ -96,7 +99,7 @@ def resolve_hkex_stock(hk_code="", ticker="", name_zh="", raise_on_error=False):
         return None
 
 
-def fetch_hkex_filings(ticker, since_dt=None, hk_code="", name_zh="", limit=20):
+def fetch_hkex_filings(ticker: str, since_dt: datetime | None = None, hk_code: str = "", name_zh: str = "", limit: int = 20) -> list[dict[str, Any]] | None:
     """
     Official HKEXnews filings for a dual-listed ADR (e.g. QFIN 03660, LU 06623)
     or HK stock. Returns a list of items, [] when not HK-listed, or None on

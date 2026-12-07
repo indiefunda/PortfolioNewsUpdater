@@ -37,6 +37,7 @@ if _ROOT not in sys.path:
 from pnu import (
     adhoc as _pnu_adhoc,
     ai as _pnu_ai,
+    cli as _pnu_cli,
     config as _pnu_config,
     dates as _pnu_dates,
     db as _pnu_db,
@@ -76,6 +77,7 @@ _PNU_SUBMODULES = (
     _pnu_discovery,
     _pnu_macro,
     _pnu_adhoc,
+    _pnu_cli,
     _pnu_pipeline,
 )
 

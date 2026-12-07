@@ -68,7 +68,7 @@ def read_items(db_path):
             # A fresh/partial database has no `news` table. A raw traceback here
             # was the first thing a new user saw from --sync-firebase.
             raise SystemExit(f"cannot read the news table in {db_path}: {exc}. "
-                             f"Has the updater run at least once?")
+                             f"Has the updater run at least once?") from exc
     finally:
         conn.close()
     return [dict(r) for r in rows]

@@ -223,7 +223,7 @@ check("M11: traceback.print_exc() guarded in __main__",
       "try:\n            traceback.print_exc()\n        except Exception:" in nu_src)
 check("M13: company rss_feeds handles null and routes through fetch_source",
       'feeds = (config.get("rss_feeds") or {}).get(ticker) or []' in pipeline_src
-      and 'fetch_source(\n                "RSS",' in pipeline_src)
+      and bool(re.search(r'fetch_source\(\s*"RSS",', pipeline_src)))
 
 # M12: --purge-macro-noise --dry-run and --translate --dry-run exit cleanly with JSON
 p_pmn = subprocess.run([sys.executable, os.path.join(ROOT, "news_updater.py"),

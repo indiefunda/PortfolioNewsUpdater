@@ -1,5 +1,7 @@
 """Chinese financial sources: Eastmoney search, Guba, Baidu news, and 7x24 wires."""
 
+from __future__ import annotations
+
 from datetime import datetime
 import html
 import json
@@ -8,6 +10,7 @@ import sys
 import time
 
 import requests
+from typing import Any
 
 from pnu.config import (
     BAIDU_NEWS_URL,
@@ -33,7 +36,7 @@ from pnu.dedup import (
 # ---------------------------------------------------------------------------
 # Eastmoney (东方财富) - Chinese financial news search API (no key needed)
 # ---------------------------------------------------------------------------
-def fetch_eastmoney_search(query, since_dt=None, limit=10, terms=None):
+def fetch_eastmoney_search(query: str, since_dt: datetime | None = None, limit: int = 10, terms: list[str] | None = None) -> list[dict[str, Any]] | None:
     """
     Search Chinese financial news on Eastmoney by keyword (e.g. 分期乐).
     Public JSONP API; returns a list of items, or None on a hard failure.
@@ -169,7 +172,7 @@ def _guba_article_list(html):
     return posts if isinstance(posts, list) else []
 
 
-def fetch_guba(ticker, since_dt=None, terms=None, limit=80):
+def fetch_guba(ticker: str, since_dt: datetime | None = None, terms: list[str] | None = None, limit: int = 80) -> list[dict[str, Any]] | None:
     """
     One Eastmoney 股吧 board for one ticker. Returns items, or None on a hard
     fetch failure (so the delta is not advanced past a window we never read).
@@ -256,7 +259,7 @@ def fetch_guba(ticker, since_dt=None, terms=None, limit=80):
 # ---------------------------------------------------------------------------
 # Baidu news (best-effort; degrades gracefully)
 # ---------------------------------------------------------------------------
-def fetch_baidu_news(query, since_dt=None, limit=10, terms=None):
+def fetch_baidu_news(query: str, since_dt: datetime | None = None, limit: int = 10, terms: list[str] | None = None) -> list[dict[str, Any]] | None:
     """
     Baidu news search page (tn=news). HTML is parsed with a regex on the
     news-title blocks. Best-effort source: an unparseable page returns []
@@ -326,7 +329,7 @@ EASTMONEY_WIRE_PAGES = 2
 # Sina's page holds ~2.5 h, so covering the 16 h overnight gap needs ~7 pages.
 SINA_WIRE_PAGES = 10
 
-def fetch_eastmoney_724(limit=200, pages=EASTMONEY_WIRE_PAGES):
+def fetch_eastmoney_724(limit: int = 200, pages: int = EASTMONEY_WIRE_PAGES) -> list[dict[str, Any]] | None:
     """
     Eastmoney 7x24 breaking-news wire (kuaixun), paginated.
 
@@ -390,7 +393,7 @@ def fetch_eastmoney_724(limit=200, pages=EASTMONEY_WIRE_PAGES):
     return items
 
 
-def fetch_sina_724(limit=100, pages=SINA_WIRE_PAGES):
+def fetch_sina_724(limit: int = 100, pages: int = SINA_WIRE_PAGES) -> list[dict[str, Any]] | None:
     """
     Sina 7x24 fast-news wire (财经7x24), paginated backwards.
 

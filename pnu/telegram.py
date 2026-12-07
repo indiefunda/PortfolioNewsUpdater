@@ -1,5 +1,7 @@
 """Telegram message transport, HTML formatting, snapshot rendering, and push-selection gates."""
 
+from __future__ import annotations
+
 from datetime import datetime, timedelta
 import html
 import re
@@ -7,6 +9,7 @@ import sys
 import urllib.parse
 
 import requests
+from typing import Any
 
 from pnu import state
 from pnu.config import (
@@ -22,7 +25,7 @@ from pnu.dates import (
 from pnu.db import _story_already_pushed
 from pnu.state import _cfg_int
 
-def build_snapshot(conn, hours=24, limit=10):
+def build_snapshot(conn: Any, hours: int = 24, limit: int = 10) -> str | None:
     """
     'Manual run' digest: the most important stored items from the last
     'hours' (regardless of push state), so a manual run ALWAYS delivers
@@ -106,7 +109,7 @@ def _split_message(message):
     return chunks
 
 
-def send_telegram(token, chat_id, message, parse_mode=None):
+def send_telegram(token: str, chat_id: str, message: str, parse_mode: str | None = None) -> tuple[bool, str]:
     """Send a digest. Returns (ok, mode) where mode is 'html' or 'plain'.
 
     Sent as HTML so links carry a short label instead of a 150-character URL.
@@ -227,7 +230,7 @@ def _short_host(url):
     return host[4:] if host.startswith("www.") else host
 
 
-def html_to_plain(text):
+def html_to_plain(text: Any) -> str:
     """Render an HTML digest as plain text.
 
     Used as a fallback if Telegram rejects the HTML: a bare URL is still
@@ -237,7 +240,7 @@ def html_to_plain(text):
     return html.unescape(re.sub(r"<[^>]+>", "", text))
 
 
-def append_source_lines(lines, item, indent="    "):
+def append_source_lines(lines: list[str], item: dict[str, Any], indent: str = "    ") -> None:
     """The item's link, plus an English translation link for Chinese sources.
 
     The digest shows the AI's English title but links to the ORIGINAL page. For
@@ -256,8 +259,8 @@ def append_source_lines(lines, item, indent="    "):
     lines.append(indent + " · ".join(parts))
 
 
-def format_digest(filtered, ticker_count, stored_count=0, run_label=None,
-                  web_url=""):
+def format_digest(filtered: list[dict[str, Any]], ticker_count: int, stored_count: int = 0, run_label: str | None = None,
+                  web_url: str = "") -> str | None:
     if not filtered:
         return None
     # Name the run so it is obvious WHICH digest this is: the 09:15 ET read
@@ -308,7 +311,7 @@ def format_digest(filtered, ticker_count, stored_count=0, run_label=None,
     return "\n".join(lines)
 
 
-def select_push_items(enriched, config, conn=None, now=None):
+def select_push_items(enriched: list[dict[str, Any]], config: dict[str, Any], conn: Any = None, now: datetime | None = None) -> list[dict[str, Any]]:
     """
     Decide which enriched items go to the Telegram digest.
 
@@ -498,7 +501,7 @@ def select_push_items(enriched, config, conn=None, now=None):
     return pushed
 
 
-def is_primary_event(item):
+def is_primary_event(item: dict[str, Any]) -> bool:
     """
     Is this a primary-source corporate fact rather than a write-up about one?
 
@@ -532,7 +535,7 @@ PRIMARY_EVENT_RE = re.compile(
 VETO_MAX_IMPORTANCE = 5
 
 
-def push_decision_counts(enriched):
+def push_decision_counts(enriched: list[dict[str, Any]]) -> dict[str, int]:
     """Per-reason counters for the 'why wasn't this pushed' run log."""
     counts = {"irrelevant": 0, "ai_unavailable": 0, "undated": 0, "too_old": 0,
               "repeat": 0, "event_repeat": 0, "same_story": 0, "dup": 0,

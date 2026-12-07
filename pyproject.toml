@@ -4,7 +4,8 @@ line-length = 120
 exclude = ["_audit", "web_public", ".git", "__pycache__"]
 
 [tool.ruff.lint]
-select = ["F", "E711", "E712", "E721"]
+select = ["F", "B", "E711", "E712", "E721"]
+ignore = ["B905"]
 
 [tool.ruff.lint.per-file-ignores]
 # Facade entrypoints intentionally re-export package symbols via wildcard/aliases.

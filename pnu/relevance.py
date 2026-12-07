@@ -201,7 +201,7 @@ _GENERIC_NAME_WORDS = {
     "china", "chinese", "automotive", "insurance", "holdings", "holding",
     "technology", "technologies", "financial", "finance", "systems", "group",
     "global", "digital", "online", "national", "international", "bank",
-    "capital", "consumer", "credit", "loan", "loans", "technology",
+    "capital", "consumer", "credit", "loan", "loans",
 }
 
 

@@ -1,7 +1,10 @@
 """Run history ledger, quiet-run heartbeat, and source-health silence warnings."""
 
+from __future__ import annotations
+
 from datetime import datetime
 import sys
+from typing import Any
 
 from pnu import state
 from pnu.config import RUN_HISTORY_LIMIT
@@ -15,12 +18,12 @@ from pnu.telegram import send_telegram
 # ---------------------------------------------------------------------------
 # Run history (same pattern as the cloud price monitor)
 # ---------------------------------------------------------------------------
-def load_run_history():
+def load_run_history() -> list[dict[str, Any]]:
     records = _read_json(state.RUN_HISTORY_FILE, [])
     return records if isinstance(records, list) else []
 
 
-def append_run_record(record):
+def append_run_record(record: dict[str, Any]) -> None:
     if state.NO_WRITE:
         return
     try:
@@ -49,7 +52,7 @@ HEARTBEAT_AFTER_QUIET_RUNS = 2
 HEARTBEAT_REMINDER_EVERY = 4
 
 
-def quiet_run_streak(history, status="ran", sent=0):
+def quiet_run_streak(history: list[dict[str, Any]] | None, status: str | None = "ran", sent: int = 0) -> int:
     """
     Consecutive completed runs that delivered nothing, counting THIS one.
 
@@ -68,9 +71,9 @@ def quiet_run_streak(history, status="ran", sent=0):
     return streak
 
 
-def heartbeat_due(history, status="ran", sent=0,
-                  after=HEARTBEAT_AFTER_QUIET_RUNS,
-                  every=HEARTBEAT_REMINDER_EVERY):
+def heartbeat_due(history: list[dict[str, Any]] | None, status: str | None = "ran", sent: int = 0,
+                  after: int = HEARTBEAT_AFTER_QUIET_RUNS,
+                  every: int = HEARTBEAT_REMINDER_EVERY) -> bool:
     """
     True when this quiet streak has earned a heartbeat message.
 
@@ -106,7 +109,7 @@ def _friendly_run_time(stamp):
         return str(stamp or "?")
 
 
-def build_quiet_heartbeat(record, streak, history, label=""):
+def build_quiet_heartbeat(record: dict[str, Any], streak: int, history: list[dict[str, Any]] | None, label: str = "") -> str:
     """The heartbeat text: what ran, what it found, and when you last heard from it."""
     when = _friendly_run_time(record.get("timestamp"))
     if label and label != "manual":
@@ -139,8 +142,8 @@ def build_quiet_heartbeat(record, streak, history, label=""):
     return "\n".join(lines)
 
 
-def maybe_send_quiet_heartbeat(record, config, token, chat_id, label="",
-                               dry_run=False):
+def maybe_send_quiet_heartbeat(record: dict[str, Any], config: dict[str, Any], token: str, chat_id: str, label: str = "",
+                               dry_run: bool = False) -> bool:
     """
     Send the heartbeat when the quiet streak has earned one.
 
@@ -182,7 +185,7 @@ def maybe_send_quiet_heartbeat(record, config, token, chat_id, label="",
     return ok
 
 
-def source_health_warnings(source_stats, history=None, runs=SOURCE_SILENT_RUNS):
+def source_health_warnings(source_stats: dict[str, Any] | None, history: list[dict[str, Any]] | None = None, runs: int = SOURCE_SILENT_RUNS) -> list[str]:
     """
     Sources that fetched items successfully but kept NONE, for several runs.
 

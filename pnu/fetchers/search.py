@@ -1,5 +1,7 @@
 """Budgeted paid search fetchers: Tavily, EXA neural search, and DeepSeek Search/Fetch."""
 
+from __future__ import annotations
+
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import re
@@ -7,6 +9,7 @@ import sys
 import urllib.parse
 
 import requests
+from typing import Any
 
 from pnu import state
 from pnu.config import (
@@ -50,7 +53,7 @@ from pnu.state import (
 # ---------------------------------------------------------------------------
 # Tavily - agent-grade news search (free plan: 1,000 credits/month)
 # ---------------------------------------------------------------------------
-def tavily_usage_today():
+def tavily_usage_today() -> dict[str, Any]:
     """Usage tracker: daily count (resets at midnight ET) + monthly count
     (resets on the 1st). Both caps are enforced so the free 1,000/month
     plan can never be blown through."""
@@ -65,8 +68,8 @@ def tavily_usage_today():
         data["month_count"] = 0
     return data
 
-def fetch_tavily(query, secrets, config, since_dt=None, limit=8, topic="news",
-                 terms=None):
+def fetch_tavily(query: str, secrets: dict[str, Any], config: dict[str, Any], since_dt: datetime | None = None, limit: int = 8, topic: str = "news",
+                 terms: list[str] | None = None) -> list[dict[str, Any]] | None:
     """
     Tavily search (default topic=news for fresh news; topic=general for
     company/lookup research). One "basic" search = 1 credit on the free plan.
@@ -175,7 +178,7 @@ def fetch_tavily(query, secrets, config, since_dt=None, limit=8, topic="news",
         print(f"  [error] Tavily search '{query}': {exc}", file=sys.stderr)
         return None
 
-def exa_usage_today():
+def exa_usage_today() -> dict[str, Any]:
     """EXA usage tracker: daily count (resets at midnight ET) + monthly count.
     Both caps are enforced so the free ~1,000/month plan is never blown."""
     data = _read_json(state.EXA_USAGE_FILE, {})
@@ -190,8 +193,8 @@ def exa_usage_today():
     return data
 
 
-def fetch_exa(query, secrets, config, since_dt=None, limit=6, with_text=False,
-              category="news"):
+def fetch_exa(query: str, secrets: dict[str, Any], config: dict[str, Any], since_dt: datetime | None = None, limit: int = 6, with_text: bool = False,
+              category: str = "news") -> list[dict[str, Any]] | None:
     """
     EXA AI neural search. Finds pages ABOUT the concept, not just containing
     the keywords - catches differently-worded big news the regex never sees,
@@ -277,8 +280,9 @@ def fetch_exa(query, secrets, config, since_dt=None, limit=6, with_text=False,
                 "snippet": (r.get("text") or "")[:300],
             })
         if dropped:
+            since_lbl = since_dt.strftime("%Y-%m-%d %H:%M") if since_dt else "none"
             print(f"  [exa] dropped {dropped} stale/undated result(s) "
-                  f"(delta window starts {since_dt.strftime('%Y-%m-%d %H:%M')}).")
+                  f"(delta window starts {since_lbl}).")
         if junk:
             print(f"  [exa] dropped {junk} junk-domain result(s) "
                   f"(content farms / disposable spam hosts).")
@@ -298,7 +302,7 @@ def fetch_exa(query, secrets, config, since_dt=None, limit=6, with_text=False,
 #     which makes a per-ticker-per-run query affordable (~$0.30/month here);
 #   * it is a natural BACKUP: when Tavily or EXA hit their caps it keeps going,
 #     and its query operators (lang:/site:/after:) make the intent precise.
-def deepseek_key(secrets, config):
+def deepseek_key(secrets: dict[str, Any] | None, config: dict[str, Any] | None) -> str:
     """
     The bearer key for the DeepSeek Search API.
 
@@ -317,16 +321,16 @@ def deepseek_key(secrets, config):
     return ""
 
 
-def deepseek_enabled(secrets, config, source_key="deepseek_search"):
+def deepseek_enabled(secrets: dict[str, Any] | None, config: dict[str, Any] | None, source_key: str = "deepseek_search") -> bool:
     """Is this DeepSeek source switched on AND usable?"""
-    if not (config.get("sources", {}) or {}).get(source_key, True):
+    if not ((config or {}).get("sources", {}) or {}).get(source_key, True):
         return False
     return bool(deepseek_key(secrets, config))
 
 
 
 
-def deepseek_usage_today():
+def deepseek_usage_today() -> dict[str, Any]:
     """
     DeepSeek usage tracker.
 
@@ -470,7 +474,7 @@ def _date_from_page(url, timeout=8):
     return ""
 
 
-def deepseek_hk_code(meta, ticker=""):
+def deepseek_hk_code(meta: dict[str, Any] | None, ticker: str = "") -> str:
     """The HK listing code (e.g. 06623 for Lufax), from profile or KNOWN_HK_CODES."""
     code = re.sub(r"\D", "", str((meta or {}).get("hk_code") or ""))
     if not code:
@@ -510,14 +514,14 @@ def deepseek_press_query(name, site, since_dt):
     return f"{name} site:{site} after:{_deepseek_after(since_dt)}"[:128]
 
 
-def deepseek_press_site(now=None):
+def deepseek_press_site(now: datetime | None = None) -> str:
     """Rotate the press outlet by day so every paper gets a turn."""
     now = now or datetime.now(EASTERN)
     return DEEPSEEK_PRESS_SITES[now.timetuple().tm_yday % len(DEEPSEEK_PRESS_SITES)]
 
-def fetch_deepseek_search(query, secrets, config, since_dt=None, limit=10,
-                          terms=None, lang=None, ori_question=None,
-                          require_date=None, event_terms=None):
+def fetch_deepseek_search(query: str, secrets: dict[str, Any], config: dict[str, Any], since_dt: datetime | None = None, limit: int = 10,
+                          terms: list[str] | None = None, lang: str | None = None, ori_question: str | None = None,
+                          require_date: bool | None = None, event_terms: tuple[str, ...] | list[str] | None = None) -> list[dict[str, Any]] | None:
     """
     One DeepSeek Search request.
 
@@ -657,8 +661,9 @@ def fetch_deepseek_search(query, secrets, config, since_dt=None, limit=10,
             "rerank_score": r.get("rerank_score"),
         })
     if dropped:
+        since_lbl = since_dt.strftime("%Y-%m-%d %H:%M") if since_dt else "none"
         print(f"  [deepseek] dropped {dropped} stale/undated result(s) "
-              f"(delta window starts {since_dt.strftime('%Y-%m-%d %H:%M')}).")
+              f"(delta window starts {since_lbl}).")
     if junk:
         print(f"  [deepseek] dropped {junk} junk-domain result(s).")
     if dropped_event:
@@ -667,7 +672,7 @@ def fetch_deepseek_search(query, secrets, config, since_dt=None, limit=10,
     return items
 
 
-def fetch_deepseek_page(url, secrets, config):
+def fetch_deepseek_page(url: str, secrets: dict[str, Any], config: dict[str, Any]) -> str:
     """
     Fetch one page as Markdown through the DeepSeek Fetch API.
 

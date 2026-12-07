@@ -383,22 +383,9 @@ class Handler(BaseHTTPRequestHandler):
                 "Could not determine the server's home directory over SSH (is the VM still booting?).",
             )
         out, err = "", ""
-        files = [
-            "news_updater.py", "news_web.py", "requirements.txt", "setup_cloud.sh",
-            "config_local.json", "secrets_local.json",
-        ]
-        for f in files:
-            src = os.path.join(config_store.BASE_DIR, f)
-            if os.path.exists(src):
-                ok, o, e = gcloud_cli.run_gcloud(
-                    ["compute", "scp", "--zone", zone, src, f"{config_store.VM_NAME}:{home}/", "--quiet"],
-                    timeout=180,
-                )
-                out += o
-                err += e
-                if not ok:
-                    return False, out, err + "\nUpload failed while copying %s." % f
-        # Deploy the modular `pnu/` package when present (atomic tarball swap).
+        # Deploy the modular `pnu/` package FIRST (atomic tarball swap via
+        # `pnu.old`) so `news_updater.py` is never present on the VM without a
+        # matching `pnu/` directory if cron fires mid-deploy or SCP fails.
         pnu_dir = os.path.join(config_store.BASE_DIR, "pnu")
         if os.path.isdir(pnu_dir):
             import tarfile
@@ -426,9 +413,10 @@ class Handler(BaseHTTPRequestHandler):
                 ok, o, e = gcloud_cli.run_gcloud(
                     ["compute", "ssh", "--zone", zone, config_store.VM_NAME,
                      "--command",
-                     "cd ~ && rm -rf pnu.new && mkdir -p pnu.new && "
+                     "cd ~ && rm -rf pnu.new pnu.old && mkdir -p pnu.new && "
                      "tar -xzf pnu_pkg.tar.gz -C pnu.new && "
-                     "rm -rf pnu && mv pnu.new/pnu pnu && rm -rf pnu.new pnu_pkg.tar.gz",
+                     "(test ! -e pnu || mv pnu pnu.old) && "
+                     "mv pnu.new/pnu pnu && rm -rf pnu.old pnu.new pnu_pkg.tar.gz",
                      "--quiet"],
                     timeout=120,
                 )
@@ -442,6 +430,21 @@ class Handler(BaseHTTPRequestHandler):
                         os.remove(tar_path)
                     except OSError:
                         pass
+        files = [
+            "news_updater.py", "news_web.py", "requirements.txt", "setup_cloud.sh",
+            "config_local.json", "secrets_local.json",
+        ]
+        for f in files:
+            src = os.path.join(config_store.BASE_DIR, f)
+            if os.path.exists(src):
+                ok, o, e = gcloud_cli.run_gcloud(
+                    ["compute", "scp", "--zone", zone, src, f"{config_store.VM_NAME}:{home}/", "--quiet"],
+                    timeout=180,
+                )
+                out += o
+                err += e
+                if not ok:
+                    return False, out, err + "\nUpload failed while copying %s." % f
         ok, o, e = gcloud_cli.run_gcloud(
             ["compute", "ssh", "--zone", zone, config_store.VM_NAME,
              "--command", "cd ~ && chmod 600 secrets_local.json 2>/dev/null || true; bash setup_cloud.sh",
