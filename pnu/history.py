@@ -199,14 +199,14 @@ def source_health_warnings(source_stats: dict[str, Any] | None, history: list[di
     recent = list(history or [])[:max(0, runs - 1)] if runs > 1 else []
     out = []
     for name, st in sorted((source_stats or {}).items()):
-        if st.get("failed") or st.get("fetched"):
+        if st.get("failed") or st.get("fetched") or st.get("wire_items"):
             continue                      # producing, or failing loudly
         seen = [((r.get("source_stats") or {}).get(name) or {}) for r in recent]
         # Stay quiet until the full window has recorded this source: otherwise a
         # freshly deployed field would warn on its first run.
         if len(recent) < max(1, runs - 1) or not seen or any(not s for s in seen):
             continue
-        if all(s.get("fetched") == 0 and not s.get("failed") for s in seen):
+        if all(s.get("fetched") == 0 and not s.get("wire_items") and not s.get("failed") for s in seen):
             out.append(f"{name} kept 0 items across {len(seen) + 1} runs - it may be "
                        f"broken (the delta still advances, so nothing is retried).")
     return out

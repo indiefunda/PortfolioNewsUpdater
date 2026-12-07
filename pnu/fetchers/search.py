@@ -666,7 +666,7 @@ def fetch_deepseek_search(query: str, secrets: dict[str, Any], config: dict[str,
         print(f"  [deepseek] dropped {dropped} stale/undated result(s) "
               f"(delta window starts {since_lbl}).")
     if junk:
-        print(f"  [deepseek] dropped {junk} junk-domain result(s).")
+        print(f"  [deepseek] dropped {junk} junk-domain/quote-page result(s).")
     if dropped_event:
         print(f"  [deepseek] dropped {dropped_event} result(s) with no event "
               f"word (profile/quote pages).")

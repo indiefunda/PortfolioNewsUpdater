@@ -612,6 +612,8 @@ def _fetch_one_ticker(
         if raw is None:
             print(f"  [warn] {ticker} {wire_src} wire fetch failed - "
                   f"NOT advancing delta.")
+            stat = source_stats.setdefault(wire_src, {"fetched": 0, "kept": 0, "failed": 0})
+            stat["failed"] += 1
             continue
 
         def _wire(sd, raw=raw, src=wire_src, terms=zh_terms):
@@ -644,6 +646,9 @@ def _fetch_one_ticker(
         # strict=True would double-filter and lose the semantic
         # match: the term filter above decides relevance.
         fetch_source(wire_src, _wire, src_status(wire_key, strict=False))
+        source_stats.setdefault(
+            wire_src, {"fetched": 0, "kept": 0, "failed": 0}
+        )["wire_items"] = len(raw)
 
     # 3.6) EXA neural search - semantic recall: finds pages ABOUT the
     #      company that keyword search misses ("the Shenzhen-based insurer"
@@ -1338,6 +1343,7 @@ def main():
 
     pushed = []
     enriched = []
+    promoted = 0
     if all_new:
         # ---- AI analysis: translate + summarize + score + dedup in ONE call
         # per ticker (the seen-ledger history is folded into the prompt, so no
@@ -1372,9 +1378,10 @@ def main():
         floor = _cfg_int(config, "push_min_importance", 5)
         max_digest = _cfg_int(config, "max_digest_items", 10)
         max_per_ticker = max(1, _cfg_int(config, "push_max_per_ticker", 2))
+        stored_not_pushed = max(0, promoted - len(pushed))
         print(f"  Pushing {len(pushed)} item(s) to Telegram "
               f"(importance >= {floor}, cap {max_digest}, max {max_per_ticker}/ticker). "
-              f"{len(enriched) - len(pushed)} item(s) stored for browsing.")
+              f"{stored_not_pushed} item(s) stored for browsing.")
         reasons = push_decision_counts(enriched)
         if reasons:
             print("  Not pushed: " + ", ".join(f"{k}={v}" for k, v in

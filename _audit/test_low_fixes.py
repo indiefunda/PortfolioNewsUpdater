@@ -102,6 +102,12 @@ warns_l2 = nu.source_health_warnings({"Guba": {"fetched": 0, "kept": 0, "failed"
                                      history=hist_l2, runs=4)
 check("L2: source_health_warnings ignores historical runs where source failed",
       warns_l2 == [], repr(warns_l2))
+hist_wire = [{"source_stats": {"Eastmoney724": {"fetched": 0, "kept": 0, "failed": 0}}}] * 4
+warns_wire = nu.source_health_warnings(
+    {"Eastmoney724": {"fetched": 0, "kept": 0, "failed": 0, "wire_items": 200}},
+    history=hist_wire, runs=5)
+check("L2b: source_health_warnings treats healthy global wire (wire_items > 0) as alive",
+      warns_wire == [], repr(warns_wire))
 
 # L3: build_quiet_heartbeat cites 00:00 / 09:15 ET (not stale 09:15 / 17:00 ET)
 hb = nu.build_quiet_heartbeat({"timestamp": "2026-12-05 09:15:00 EST", "new_items": 0,
