@@ -13,18 +13,15 @@ This can share the same free VM as the price monitor - it just deploys the
 news files and adds a separate 2x-daily cron job.
 """
 
-import base64
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import urllib.request
 import webbrowser
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 

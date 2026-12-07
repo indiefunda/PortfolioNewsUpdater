@@ -70,6 +70,7 @@ OFFLINE = [
     ("py", "show_pane_order.py", []),
     ("py", "verify_docs.py", []),
     ("py", "check_line_endings.py", []),
+    ("py", "check_static.py", []),
     ("node", "test_tabs.js", []),
     ("node", "test_panel_guard.js", []),
 ]

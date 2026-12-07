@@ -4666,7 +4666,6 @@ def ensure_company_meta(ticker, config, secrets, force=False, persist=True,
         save_lookup(lookup)
 
     entry = lookup.get(ticker)
-    today = datetime.now(EASTERN).strftime("%Y-%m-%d")
     refresh_days = _cfg_int(config, "lookup_refresh_days", LOOKUP_REFRESH_DAYS)
 
     needs_discovery = force or entry is None
